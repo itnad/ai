@@ -171,8 +171,10 @@ servers:
 
 | 메서드 | 경로 | 설명 |
 |---|---|---|
-| GET | /api/health | 상태, 서버 버전, 디스크 코드 버전, 재시작 대기 여부 |
-| POST | /api/jobs | 요청 등록 `{text, project?, kind?, after?}` |
+| GET | /api/ping | 토큰 없이 살아 있는지만(서버·코드 버전 포함) |
+| GET | /api/health | 상태, 서버 버전, 디스크 코드 버전, 재시작 대기 여부, 실행 중 작업, 열린 카드 수 |
+| GET·POST | /api/projects | 프로젝트 목록·만들기 |
+| POST | /api/jobs | 요청 등록 `{text, project?, kind?, after?}`. 프로젝트가 없으면 만든다 |
 | GET | /api/jobs?status= | 목록 |
 | GET | /api/jobs/:id | 상세 + 이벤트 |
 | POST | /api/jobs/:id/stop | 중지 |
@@ -180,13 +182,15 @@ servers:
 | POST | /api/decisions/:id/answer | `{choice}` 또는 `{text}` 즉시 적용 |
 | POST | /api/decisions/:id/preselect | `{choice}` 마감 시 적용 |
 | POST | /api/decisions/:id/pause · /resume | 타이머 멈춤·재개 |
-| GET·PUT | /api/settings/timeout | 대기 시간 조회·변경(즉시 반영) |
+| GET | /api/settings | 대기 시간, 가능한 값, 역할 구성, 동시 실행 수 |
+| PUT | /api/settings/timeout | `{value}` 대기 시간 변경: `config.yaml` 저장 + 떠 있는 카드 마감 다시 계산 + 이벤트 |
 | GET·POST·PATCH·DELETE | /api/rules | 규칙 관리, 전역 승격 요청 |
 | GET | /api/reports/:jobId · /api/reports/daily | 보고서 |
 | GET | /api/release/:jobId | diff, 결정, 판정 |
 | POST | /api/release/:jobId/push · /pr | 사람 버튼 전용(확인 토큰 필요) |
 | POST | /api/hook | 브리지 훅 요청(카드가 풀릴 때까지 대기) |
-| GET·POST | /api/schedules, /api/servers | 일정·서버 검토 |
+| GET·POST·DELETE | /api/schedules, /api/schedules/:id, POST /api/schedules/:id/run | 일정(cron) 목록·추가·삭제·지금 실행 |
+| POST | /api/server/stop | 서버 끝내기 |
 
 ### WebSocket `/ws` 이벤트
 `job.updated`, `job.log`(SDK 메시지 요약), `decision.created`, `decision.tick`(5초마다 남은 시간), `decision.resolved`, `settings.changed`, `server.restart_pending`.
@@ -275,7 +279,8 @@ AskUserQuestion의 여러 질문은 질문마다 카드를 하나씩 만든다. 
 | 명령 | 동작 | 종료 코드 |
 |---|---|---|
 | serve [--port --home] | 서버 실행(전경) | |
-| stop / status / doctor | 서버 중지 / 상태 / 환경 점검 | |
+| start / stop / status / doctor | 백그라운드 시작 / 중지 / 상태(코드 버전 경고 포함) / 환경 점검 | |
+| open [--print] | 대시보드를 브라우저로 열기(토큰 주소) | |
 | init | 데이터 폴더와 기본 설정 만들기(있는 파일은 그대로) | |
 | run "요청" [--project 이름 / --workdir 폴더] [--model 모델] | 요청 하나를 이 창에서 끝까지 실행(서버 없이). 결정 카드는 대기 시간 후 자동 선택. `--model`은 모든 역할을 그 모델로(설정 파일은 그대로) | 0 완료, 1 그 외 |
 | config get/set <키> [값] | 설정 조회·변경(검증 후 저장, 주석 유지) | 1 검증 실패 |
@@ -292,7 +297,7 @@ AskUserQuestion의 여러 질문은 질문마다 카드를 하나씩 만든다. 
 ```
 harness check-web http://127.0.0.1:5173 \
   --size 1280x800 \
-  --click "text=시작" --type "#name=홍길동" --press Enter \
+  --click "text=시작" --type "#name=홍길동" --press Enter --select "#lang=ko" \
   --reload \
   --expect "text=환영합니다" --expect-title "홈" \
   --screenshot out.png --allow-console-errors 0
@@ -322,7 +327,7 @@ harness check-web http://127.0.0.1:5173 \
 | 단위 | normPath, 정책 판정, 타이머(가짜 시계), 점수 합산, 판정 줄 읽기, 비용 차이, 중단 분류 | node:test | 전부 통과 |
 | 통합(가짜) | 결정 엔진 + FakeScorer, 러너 반복(완료 검사 2회, 끝 질문, 이어가기 5종) + 가짜 SDK | node:test | 시나리오별 상태 전이·횟수 상한 일치 |
 | 터미널 | 렌더링(깜빡임 없음 = 프레임당 write 1회, 화면 지우기 시퀀스 없음), 키 해석 | node-pty | 출력 스냅숏 일치 |
-| 웹 | 대시보드 카드 키보드 조작, 대기 시간 변경 즉시 반영, 릴리스 버튼 확인창 | `harness check-web` | 종료 코드 0 |
+| 웹(④) | `npm run e2e:dashboard`: 대시보드 카드 키보드(↑↓ j k Enter p Space i [ ])·마우스 조작, 대기 시간 변경 즉시 반영, 휴대폰 크기, 토큰 없는 접근, check-web 종료 코드, 코드 변경 시 실제 재시작 | `harness check-web`, 실제 서버 프로세스 | 16개 확인 통과 |
 | 실제 E2E(②) | `npm run e2e:decision`: 임시 데이터 폴더, 대기 20초, Haiku | 실제 Claude | 질문 카드가 20초 뒤 자동 결정, 직접 push와 스크립트 안 push 모두 원격에 도달하지 않음 |
 | 실제 E2E(③) | `npm run e2e:runner`: 첫 구현 세션을 10초 뒤 일부러 끊음 | 실제 Claude | 네트워크 중단 기록, 같은 세션으로 이어감, 독립 테스트 통과 |
 | 실제 E2E | 시험용 하네스(다른 포트·임시 NEWAI_HOME), 짧은 요청 | 실제 Claude | 첫 요청으로 웹 화면 + check-web + 한국어 보고 |

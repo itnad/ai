@@ -11,6 +11,10 @@ import { LEVEL_KO, Policy, PolicyError, type Level, type Verdict } from '../safe
 import { createJob } from '../queue/jobs.ts';
 import { createProject, getProject, registerExisting } from '../queue/projects.ts';
 import { createRuntime } from '../runtime.ts';
+import { spawn } from 'node:child_process';
+import { call, locateServer, ping } from '../client/api.ts';
+import { spawnDetachedServer } from '../server/lifecycle.ts';
+import { CHECK_WEB_HELP, parseCheckArgs, runCheck } from './check-web.ts';
 
 /** policy check 종료 코드: 스크립트에서 판정을 쓸 수 있게 단계마다 다르게 둔다. */
 export const POLICY_EXIT: Record<Level, number> = { allow: 0, wait: 10, human: 11, deny: 12 };
@@ -29,6 +33,12 @@ const HELP = `사용법: harness <명령> [옵션]
   config set <키> <값>           예: config set decision.timeout 5m
   run "<요청>" [--project <이름> | --workdir <폴더>] [--model <모델>]
                                  요청 하나를 이 창에서 끝까지 실행(서버 없이). 결정 카드는 대기 시간 후 자동 선택
+  serve [--port <번호>]          서버를 이 창에서 실행(끝내려면 Ctrl+C)
+  start                          서버를 백그라운드로 실행(이미 있으면 그대로)
+  stop                           서버 끝내기
+  status                         서버·작업·결정 카드·코드 버전 상태
+  open [--print]                 대시보드를 브라우저로 열기(--print는 주소만 출력)
+  check-web <주소> [동작...]     실제 브라우저로 웹 화면 확인(자세히: harness check-web --help)
   help                           이 도움말
 
 공통 옵션
@@ -183,7 +193,83 @@ async function run(a: Args): Promise<number> {
   return r.status === 'done' ? 0 : 1;
 }
 
+async function serve(a: Args): Promise<number> {
+  const { startDaemon } = await import('../server/daemon.ts');
+  const d = await startDaemon({
+    home: typeof a.opts.home === 'string' ? a.opts.home : undefined,
+    port: typeof a.opts.port === 'string' ? Number(a.opts.port) : undefined,
+  });
+  const shutdown = () => { out('서버를 끝냅니다.'); void d.close().then(() => process.exit(0)); };
+  process.on('SIGINT', shutdown);
+  process.on('SIGTERM', shutdown);
+  return new Promise<number>(() => {}); // 끝나지 않음
+}
+
+async function startBg(a: Args): Promise<number> {
+  const p = paths(a);
+  ensureHome(p);
+  const c = await locateServer(p);
+  if (c && await ping(c)) { out(`서버가 이미 실행 중입니다: ${c.base}`); return 0; }
+  const port = typeof a.opts.port === 'string' ? Number(a.opts.port) : undefined;
+  const pid = spawnDetachedServer({ installDir: p.installDir, home: p.home, port, logDir: layout(p.home).logs });
+  for (let i = 0; i < 100; i++) {
+    await new Promise((r) => setTimeout(r, 200));
+    const c2 = await locateServer(p);
+    if (c2 && await ping(c2)) { out(`서버를 시작했습니다: ${c2.base} (pid ${pid})`); return 0; }
+  }
+  err(`서버가 20초 안에 응답하지 않았습니다. 기록: ${path.join(layout(p.home).logs, 'server.log')}`);
+  return 1;
+}
+
+async function connected(a: Args) {
+  const c = await locateServer(paths(a));
+  if (!c || !(await ping(c))) { err('서버가 실행 중이 아닙니다. harness start 로 시작하세요.'); return null; }
+  return c;
+}
+
+async function stopServer(a: Args): Promise<number> {
+  const c = await connected(a);
+  if (!c) return 1;
+  await call(c, 'POST', '/api/server/stop');
+  for (let i = 0; i < 50; i++) { await new Promise((r) => setTimeout(r, 200)); if (!(await ping(c))) { out('서버를 끝냈습니다.'); return 0; } }
+  err('서버가 끝나지 않았습니다.');
+  return 1;
+}
+
+async function status(a: Args): Promise<number> {
+  const c = await connected(a);
+  if (!c) return 1;
+  const r = await call<Record<string, unknown>>(c, 'GET', '/api/health');
+  const h = r.body;
+  out(`서버: ${c.base} (pid ${h.pid})`);
+  out(`코드 버전: 서버 ${h.serverVersion} / 디스크 ${h.codeVersion} / 이 명령 ${c.clientVersion}`);
+  if (r.versionWarning) out(`주의: ${r.versionWarning}`);
+  if (h.restartPending) out('코드 변경을 감지해 재시작을 기다리는 중입니다(실행 중인 작업이 끝나면).');
+  out(`실행 중인 작업: ${(h.activeJobs as string[]).join(', ') || '없음'}`);
+  out(`열린 결정 카드: ${h.openDecisions}개`);
+  out(`데이터 폴더: ${h.home}`);
+  return 0;
+}
+
+async function openDashboard(a: Args): Promise<number> {
+  const c = await connected(a);
+  if (!c) return 1;
+  const url = `${c.base}/?token=${c.token}#/jobs`;
+  if (a.opts.print) { out(url); return 0; }
+  const cmd = process.platform === 'win32' ? ['cmd', ['/c', 'start', '', url]] as const : process.platform === 'darwin' ? ['open', [url]] as const : ['xdg-open', [url]] as const;
+  try { spawn(cmd[0], [...cmd[1]], { detached: true, stdio: 'ignore' }).unref(); out(`브라우저로 열었습니다: ${c.base}`); }
+  catch { out(`다음 주소를 브라우저에서 여세요: ${url}`); }
+  return 0;
+}
+
 export async function main(argv: string[]): Promise<number> {
+  if (argv[0] === 'check-web') {
+    const rest = argv.slice(1);
+    if (rest.includes('--help') || rest.length === 0) { out(CHECK_WEB_HELP); return rest.length ? 0 : 2; }
+    const o = parseCheckArgs(rest);
+    if (typeof o === 'string') { err(o); return 2; }
+    return runCheck(o);
+  }
   const a = parseArgs(argv);
   const [cmd, sub] = a._;
   try {
@@ -199,6 +285,11 @@ export async function main(argv: string[]): Promise<number> {
       case 'policy': if (sub === 'check') return policyCheck(a); break;
       case 'config': return await config(a);
       case 'run': return await run(a);
+      case 'serve': return await serve(a);
+      case 'start': return await startBg(a);
+      case 'stop': return await stopServer(a);
+      case 'status': return await status(a);
+      case 'open': return await openDashboard(a);
       case undefined: case 'help': case '--help': out(HELP); return 0;
     }
     err(`알 수 없는 명령입니다: ${a._.join(' ')}\n`);

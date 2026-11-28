@@ -7,6 +7,9 @@ import { writeFileAtomic } from './atomicFile.ts';
 
 z.config(z.locales.ko());
 
+/** 다른 패키지가 zod 전역 언어를 바꿔도 오류 문구가 한국어로 나오도록 검증마다 넘긴다. */
+export const KO_ERRORS = z.locales.ko().localeError;
+
 export const TIMEOUTS = ['20s', '1m', '5m', '10m', '20m'] as const;
 export type DecisionTimeout = (typeof TIMEOUTS)[number];
 
@@ -93,7 +96,7 @@ export function parseConfigText(text: string, file = 'config.yaml'): Config {
     throw new ConfigError(file, doc.errors.map((e) => `YAML 문법 오류(${e.linePos?.[0] ? `${e.linePos[0].line}번째 줄` : '위치 모름'}): ${e.code}`));
   }
   const raw = doc.toJS() ?? {};
-  const r = ConfigSchema.safeParse(raw);
+  const r = ConfigSchema.safeParse(raw, { error: KO_ERRORS });
   if (!r.success) throw new ConfigError(file, formatIssues(r.error.issues));
   return r.data;
 }
@@ -117,7 +120,7 @@ export async function setConfigValue(file: string, key: string, rawValue: string
   const keys = key.split('.').filter(Boolean);
   if (!keys.length) throw new ConfigError(file, ['키가 비어 있습니다.']);
   doc.setIn(keys, coerce(rawValue));
-  const r = ConfigSchema.safeParse(doc.toJS() ?? {});
+  const r = ConfigSchema.safeParse(doc.toJS() ?? {}, { error: KO_ERRORS });
   if (!r.success) throw new ConfigError(file, formatIssues(r.error.issues));
   await writeFileAtomic(file, doc.toString());
   return r.data;

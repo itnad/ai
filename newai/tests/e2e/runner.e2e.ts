@@ -1,5 +1,5 @@
 // 실제 Claude E2E(③ 러너). 임시 데이터 폴더, 대기 20초, 모든 역할 같은 모델(기본 Haiku).
-// 첫 구현 세션을 10초 뒤 일부러 끊어 "네트워크 오류"로 만들고, 같은 세션으로 이어 가는지 본다.
+// 첫 구현 세션을 첫 도구 호출 직후 일부러 끊어 "네트워크 오류"로 만들고, 같은 세션으로 이어 가는지 본다.
 // 실행: node tests/e2e/runner.e2e.ts [모델]
 import '../../src/core/quiet.ts';
 import fs from 'node:fs';
@@ -17,7 +17,7 @@ const home = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'newai-e2e-run-')),
 ensureHome({ installDir: findInstallDir(), home });
 await setConfigValue(layout(home).config, 'decision.timeout', '20s');
 
-/** 첫 구현 세션만 10초 뒤 끊고 네트워크 오류처럼 돌려준다. */
+/** 첫 구현 세션만 첫 도구 호출 직후 끊고 네트워크 오류처럼 돌려준다. */
 class InterruptOnce implements SessionDriver {
   private readonly real = new SdkDriver();
   injected = false;
@@ -28,8 +28,10 @@ class InterruptOnce implements SessionDriver {
       this.injected = true;
       const ac = new AbortController();
       req.signal.addEventListener('abort', () => ac.abort());
-      const t = setTimeout(() => ac.abort(), 10_000);
-      r = await this.real.run({ ...req, signal: ac.signal });
+      // 첫 도구 호출 1.5초 뒤에 끊는다(시간만으로 정하면 빨리 끝나는 경우 중단이 안 일어남).
+      let t: NodeJS.Timeout | undefined;
+      const onEvent: TurnRequest['onEvent'] = (e) => { if (e.type === 'tool_use' && !t) t = setTimeout(() => ac.abort(), 1500); req.onEvent(e); };
+      r = await this.real.run({ ...req, signal: ac.signal, onEvent });
       clearTimeout(t);
       if (r.outcome === 'aborted') r = { ...r, outcome: 'error', errors: ['fetch failed: E2E에서 일부러 낸 네트워크 중단'] };
     } else {

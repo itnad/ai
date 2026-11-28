@@ -1,6 +1,7 @@
 // 실행에 필요한 것들을 한곳에서 조립한다(CLI·E2E·서버가 함께 씀).
 // modelOverride는 메모리에서만 바꾼다. 실제 설정 파일은 건드리지 않는다.
 import './core/quiet.ts';
+import path from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import { loadConfig, parseDuration, type Config } from './core/config.ts';
 import { detectEnv, summarizeEnv } from './core/env-detect.ts';
@@ -71,7 +72,8 @@ export async function createRuntime(o: RuntimeOptions = {}): Promise<Runtime> {
     driver: o.driver ?? new SdkDriver(),
     sizer: o.sizer ?? new ClaudeSizer(judge),
     tail: o.tail ?? new ClaudeTail(judge),
-    agentEnv: buildAgentEnv(process.env, { binDir: L.bin }),
+    agentEnv: buildAgentEnv({ ...process.env, NEWAI_HOME: paths.home }, { binDir: L.bin }),
+    checkWebCmd: `"${process.execPath}" "${path.join(paths.installDir, 'bin', 'harness.js')}" check-web`,
     envSummary,
     onEvent: o.onEvent,
   });

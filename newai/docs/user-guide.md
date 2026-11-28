@@ -1,6 +1,6 @@
 # newai 사용 설명서 (초안)
 
-> **상태: 구현 중.** 지금 동작하는 것은 `harness doctor`, `harness init`, `harness policy check`, `harness config get/set`, `harness run`이다. 나머지는 각 구현 단계가 끝날 때 실제 동작에 맞춰 고친다.
+> **상태: 구현 중.** 지금 동작하는 것은 `harness doctor/init/policy check/config/run/start/stop/status/open/check-web`과 웹 대시보드다. 대화 화면 `newai`는 ⑤ 단계에서 추가된다. 나머지는 각 구현 단계가 끝날 때 실제 동작에 맞춰 고친다.
 
 ## 1. 설치
 
@@ -66,6 +66,32 @@ harness autostart install   # Windows 로그인 시 자동 실행(등록 전 확
 ```
 
 Telegram 원격 답변은 `secrets.yaml`에 봇 토큰과 chat ID를 넣고 `config.yaml`의 `notify.telegram: true`로 켠다.
+
+## 6-0. 서버와 대시보드
+
+```bash
+harness start
+```
+
+```bash
+harness open
+```
+
+- `start`는 서버를 뒤에서 켠다. 이미 켜져 있으면 그대로 둔다.
+- `open`은 대시보드를 브라우저로 연다. 처음 한 번 열면 이 브라우저는 계속 들어갈 수 있다.
+- 대시보드에서 요청을 등록하면 큐에 저장되고, 앞 작업이 끝나는 대로 실행된다. 창을 닫아도 요청은 사라지지 않는다.
+- 화면 아래 결정 카드는 키보드로 다룬다: ↑↓(또는 j k) 이동, 1~3 바로 고르기, Enter 확정, p 골라 두기, i 직접 입력, Space 타이머 멈춤, [ ] 카드 바꾸기. 마우스로 클릭해 고르고 더블 클릭으로 확정해도 된다.
+- 오른쪽 위 "대기 시간"을 바꾸면 이미 떠 있는 카드에도 바로 적용된다.
+- `harness status`로 서버·작업·카드 상태와 코드 버전을 본다. 코드를 고치면 서버가 실행 중인 작업이 끝난 뒤 스스로 새 코드로 다시 시작한다.
+- `harness stop`으로 서버를 끝낸다.
+
+## 6-0-1. 웹 화면 확인
+
+```bash
+harness check-web http://localhost:5173 --click "text=시작" --expect-text "환영합니다" --screenshot shot.png
+```
+
+동작은 적힌 순서대로 실행된다. 가려진 요소를 클릭하거나 기대한 것이 안 보이거나 콘솔 오류가 있으면 종료 코드 3이다. 기본으로 이 PC 안 주소만 연다. 자세한 옵션은 `harness check-web --help`로 본다. 브라우저가 없다는 오류가 나면 `npx playwright install chromium`으로 설치하거나 Chrome·Edge를 설치한다.
 
 ## 6-1. 요청 하나를 바로 실행하기(서버 없이)
 

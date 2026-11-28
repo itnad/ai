@@ -38,3 +38,24 @@ export function activeRules(db: DatabaseSync, projectId: string | null): string[
   return (db.prepare(`SELECT text FROM rules WHERE status = 'active' AND (scope = 'global' OR (scope = 'project' AND project_id = ?)) ORDER BY scope DESC, created_at`)
     .all(projectId) as { text: string }[]).map((r) => r.text);
 }
+
+export function listRules(db: DatabaseSync, projectId?: string | null): Rule[] {
+  const rows = (projectId
+    ? db.prepare("SELECT * FROM rules WHERE scope = 'global' OR project_id = ? ORDER BY created_at").all(projectId)
+    : db.prepare('SELECT * FROM rules ORDER BY created_at').all()) as Record<string, string | null>[];
+  return rows.map((r) => ({ id: String(r.id), scope: r.scope as RuleScope, projectId: r.project_id, text: String(r.text), origin: r.origin as Rule['origin'], status: r.status as Rule['status'] }));
+}
+
+/** 사람이 대시보드·/rules에서 바꾸는 경우: 전역 승격(사람 승인), 끄기, 문구 수정 */
+export function updateRule(db: DatabaseSync, id: string, ch: { text?: string; status?: Rule['status']; scope?: RuleScope }): boolean {
+  const cur = db.prepare('SELECT * FROM rules WHERE id = ?').get(id) as Record<string, string | null> | undefined;
+  if (!cur) return false;
+  const scope = ch.scope ?? (cur.scope as RuleScope);
+  db.prepare('UPDATE rules SET text = ?, status = ?, scope = ?, project_id = ? WHERE id = ?').run(
+    (ch.text ?? String(cur.text)).trim(), ch.status ?? String(cur.status), scope, scope === 'global' ? null : cur.project_id, id);
+  return true;
+}
+
+export function deleteRule(db: DatabaseSync, id: string): boolean {
+  return Number(db.prepare('DELETE FROM rules WHERE id = ?').run(id).changes) > 0;
+}

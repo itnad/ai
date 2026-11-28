@@ -237,6 +237,12 @@ export class DecisionEngine extends EventEmitter<EngineEvents> {
     this.emit('updated', structuredClone(c));
   }
 
+  /** 서버 종료: 타이머만 멈춘다. 카드는 DB에 남아 다음 시작 때 restore()로 되살아난다. */
+  shutdown(): void {
+    for (const t of this.timers.values()) this.clock.clearTimer(t);
+    this.timers.clear();
+  }
+
   /** 서버 재시작 후 저장된 열린 카드를 되살린다. 마감이 지난 카드는 바로 처리한다. */
   restore(): Card[] {
     if (!this.o.store) return [];

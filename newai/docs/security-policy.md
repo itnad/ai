@@ -59,7 +59,8 @@ Bash 명령은 맞는 규칙을 모두 찾고 가장 엄격한 단계를 쓴다.
 | 5. 자격 증명 분리 | 에이전트 환경에서 `GH_TOKEN`, `GITHUB_TOKEN`, `GITLAB_TOKEN`, `NPM_TOKEN`, 배포 서비스 토큰, `SSH_AUTH_SOCK` 제거, `GIT_TERMINAL_PROMPT=0`. Claude 인증 변수는 에이전트 자체에 필요하므로 남긴다 | 토큰을 이용한 우회 |
 | 6. 경로 감시 | 파일 도구 경로와 Bash 리다이렉트 대상을 `normPath`로 정규화해 판정 | 폴더 밖·보호 경로 쓰기 |
 | 7. 판단 모델 격리 | 빈 폴더, `settingSources: []`, 도구 없음 | 다른 프로젝트 기억에 의한 판단 오염 |
-| 8. 서버 접근 제어 | 127.0.0.1 바인딩, 로컬 토큰, Origin 검사, 릴리스 버튼은 1회용 확인 토큰 | 다른 웹페이지에서의 요청 위조 |
+| 8. 서버 접근 제어 | 127.0.0.1 바인딩, 로컬 토큰(`server.token`, 권한 600), 브라우저는 HttpOnly·SameSite=Strict 쿠키, 다른 Origin 요청은 403, WebSocket도 같은 검사. 릴리스 버튼은 1회용 확인 토큰(⑦) | 다른 웹페이지에서의 요청 위조 |
+| 9. 하네스 자기 보호 명령 | `harness config set`, `bridge`, `autostart`, `stop`, `serve`, `start`는 에이전트가 실행하면 사람 승인. `check-web --allow-external`은 대기 | 하네스 CLI를 통한 설정 우회 |
 
 실측: 3번 겹으로 로컬 경로·https 원격·스크립트 안의 push가 모두 막히고 fetch는 영향이 없었다(`feasibility.md`).
 

@@ -13,6 +13,8 @@ export interface PromptContext {
   env: string;
   /** 확인용 임시 파일을 대기 없이 쓸 수 있는 폴더 */
   scratch?: string;
+  /** 웹 화면 확인 명령(절대 경로) */
+  checkWeb?: string;
 }
 
 export function systemAppend(role: RoleName, c: PromptContext): string {
@@ -33,6 +35,7 @@ export function systemAppend(role: RoleName, c: PromptContext): string {
   if (role === 'tester' || role === 'reviewer' || role === 'releaser') {
     lines.push('- 당신은 읽기 전용 역할입니다. 파일을 고치거나 커밋하지 않습니다. 확인을 위한 실행(테스트, 빌드 확인, 서버 실행, 읽기 명령)만 합니다.');
   }
+  if (c.checkWeb && role !== 'researcher' && role !== 'reviewer' && role !== 'releaser') lines.push(`- 웹 화면은 실제 브라우저 확인 명령으로 클릭·키 입력·콘솔 오류를 확인합니다: ${c.checkWeb} <주소> --click <선택자> --type "<선택자>=<글자>" --press Enter --expect-text <글자> --screenshot <파일> (종료 코드 0 통과, 3 실패. 자세히: --help)`);
   if (c.scratch) lines.push(`- 확인용 임시 파일(시험 스크립트, 스크린샷)은 이 폴더에 씁니다(대기 없이 허용, 이미 있음): ${c.scratch}`);
   if (c.rules.length) lines.push('', '# 지켜야 할 규칙', ...c.rules.map((r) => `- ${r}`));
   if (c.history.length) {
@@ -51,7 +54,7 @@ export function testerPrompt(request: string, implReport: string): string {
     '', '## 구현 담당의 보고(그대로 믿지 말고 직접 확인)', implReport.slice(0, 8000),
     '', '## 할 일',
     '1. 요청에서 인수 기준 2~5개를 뽑습니다.',
-    '2. 기준마다 실제로 실행해 확인합니다(테스트, 실행, 출력 확인, 웹이면 브라우저 확인).',
+    '2. 기준마다 실제로 실행해 확인합니다(테스트, 실행, 출력 확인). 웹 화면이면 글자 검색만으로 끝내지 말고 실제 브라우저 확인 명령으로 클릭·표시를 확인합니다(서버 없는 HTML 파일은 file:///절대경로 주소).',
     '3. 파일은 고치지 않습니다.',
     '', '## 출력 형식(마지막 보고에 그대로)',
     '기준: <기준 내용>', '판정: 통과 또는 실패', '근거: <실행한 명령과 결과>',

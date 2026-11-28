@@ -1,0 +1,266 @@
+// newai 서버: REST API + WebSocket 실시간 이벤트 + 대시보드 정적 파일.
+// 모든 응답에 서버가 띄워질 때의 코드 버전과 디스크의 지금 코드 버전을 싣는다(요구사항 N2).
+import fs from 'node:fs';
+import http, { type IncomingMessage, type ServerResponse } from 'node:http';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { WebSocketServer, type WebSocket } from 'ws';
+import { setConfigValue, TIMEOUTS, parseDuration, type DecisionTimeout } from '../core/config.ts';
+import { EngineError } from '../decision/engine.ts';
+import type { Card } from '../decision/types.ts';
+import { addRule, deleteRule, listRules, updateRule } from '../learn/history.ts';
+import { createJob, getJob } from '../queue/jobs.ts';
+import { createProject, getProject, listProjects } from '../queue/projects.ts';
+import type { JobQueue } from '../queue/queue.ts';
+import type { Scheduler } from '../queue/scheduler.ts';
+import type { Runtime } from '../runtime.ts';
+import { COOKIE, isAuthorized, originAllowed } from './auth.ts';
+import type { VersionWatcher } from './lifecycle.ts';
+
+const WEB_DIR = fileURLToPath(new URL('../web/', import.meta.url));
+const MIME: Record<string, string> = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.svg': 'image/svg+xml' };
+
+export interface ServerDeps {
+  rt: Runtime;
+  queue: JobQueue;
+  scheduler: Scheduler;
+  watcher: VersionWatcher;
+  token: string;
+  /** 서버 상태(재시작 대기 등)를 알려 준다 */
+  status: () => { restartPending: boolean };
+  onStopRequest?: () => void;
+}
+
+export interface NewaiServer {
+  port: number;
+  broadcast: (type: string, data: unknown) => void;
+  close: () => Promise<void>;
+}
+
+class HttpError extends Error {
+  readonly status: number;
+  constructor(status: number, message: string) { super(message); this.status = status; }
+}
+
+async function readJson(req: IncomingMessage): Promise<Record<string, unknown>> {
+  let size = 0;
+  const chunks: Buffer[] = [];
+  for await (const c of req) {
+    size += (c as Buffer).length;
+    if (size > 1_000_000) throw new HttpError(413, '요청 본문이 너무 큽니다.');
+    chunks.push(c as Buffer);
+  }
+  if (!chunks.length) return {};
+  try { return JSON.parse(Buffer.concat(chunks).toString('utf8')) as Record<string, unknown>; }
+  catch { throw new HttpError(400, 'JSON 형식이 잘못되었습니다.'); }
+}
+
+const str = (v: unknown, name: string): string => {
+  if (typeof v !== 'string' || !v.trim()) throw new HttpError(400, `${name} 값이 필요합니다.`);
+  return v.trim();
+};
+
+export function startServer(d: ServerDeps, o: { port: number; host?: string }): Promise<NewaiServer> {
+  const { rt, queue, scheduler, watcher, token } = d;
+  const { db, engine } = rt;
+  const clients = new Set<WebSocket>();
+  let port = o.port;
+
+  const broadcast = (type: string, data: unknown) => {
+    const msg = JSON.stringify({ type, data, serverNow: Date.now() });
+    for (const c of clients) if (c.readyState === c.OPEN) c.send(msg);
+  };
+
+  const settings = () => ({
+    timeout: rt.config.decision.timeout, timeouts: TIMEOUTS, routing: rt.config.roles.routing, maxConcurrent: rt.config.runner.max_concurrent,
+  });
+  const health = (full: boolean) => ({
+    ok: true, serverVersion: watcher.bootVersion, codeVersion: watcher.diskVersion(), stale: watcher.stale,
+    ...(full ? { pid: process.pid, home: rt.paths.home, installDir: rt.paths.installDir, activeJobs: queue.activeJobIds(), openDecisions: engine.open().length, ...d.status() } : {}),
+  });
+
+  async function api(req: IncomingMessage, url: URL): Promise<unknown> {
+    const m = req.method ?? 'GET';
+    const parts = url.pathname.split('/').filter(Boolean).slice(1); // 'api' 뒤
+    const [a, id, sub] = parts;
+    if (a === 'health') return health(true);
+    if (a === 'projects' && !id) {
+      if (m === 'GET') return listProjects(db);
+      if (m === 'POST') { const b = await readJson(req); return createProject(db, rt.L.projects, str(b.name, 'name')); }
+    }
+    if (a === 'jobs') {
+      if (!id && m === 'GET') {
+        const limit = Math.min(Number(url.searchParams.get('limit') ?? 50), 500);
+        return db.prepare('SELECT j.*, p.name AS project_name FROM jobs j LEFT JOIN projects p ON p.id = j.project_id ORDER BY j.created_at DESC LIMIT ?').all(limit);
+      }
+      if (!id && m === 'POST') {
+        const b = await readJson(req);
+        const pname = typeof b.project === 'string' && b.project ? b.project : null;
+        const project = pname ? getProject(db, pname) ?? createProject(db, rt.L.projects, pname) : listProjects(db).at(-1) ?? createProject(db, rt.L.projects, 'default');
+        const job = createJob(db, { projectId: project.id, request: str(b.text, 'text'), kind: b.kind === 'pipeline' ? 'pipeline' : 'chat', afterJobId: typeof b.after === 'string' ? b.after : null });
+        broadcast('job.updated', job);
+        queue.tick();
+        return job;
+      }
+      if (id && !sub && m === 'GET') {
+        const job = getJob(db, id);
+        if (!job) throw new HttpError(404, '없는 작업입니다.');
+        const events = db.prepare('SELECT ts, type, payload FROM events WHERE job_id = ? ORDER BY id DESC LIMIT 300').all(id).reverse();
+        const decisions = db.prepare('SELECT id, source, question, candidates, status, resolved_by, answer, created_at FROM decisions WHERE job_id = ? ORDER BY created_at').all(id);
+        const reportFile = path.join(rt.L.reports, id, 'report.md');
+        return { job, events, decisions, hasReport: fs.existsSync(reportFile) };
+      }
+      if (id && sub === 'stop' && m === 'POST') { const ok = queue.stopJob(id); broadcast('job.updated', getJob(db, id)); return { ok }; }
+    }
+    if (a === 'decisions') {
+      if (!id && m === 'GET') {
+        if (url.searchParams.get('status') === 'all') return db.prepare('SELECT * FROM decisions ORDER BY created_at DESC LIMIT 200').all();
+        return engine.open();
+      }
+      if (id && m === 'POST') {
+        const b = await readJson(req);
+        let card: Card | undefined;
+        if (sub === 'answer') {
+          if (typeof b.text === 'string') engine.answer(id, { text: b.text });
+          else engine.answer(id, { index: Number(b.choice) });
+          card = engine.get(id);
+        } else if (sub === 'preselect') card = engine.preselect(id, b.choice === null ? null : Number(b.choice));
+        else if (sub === 'pause') card = engine.pause(id);
+        else if (sub === 'resume') card = engine.resume(id);
+        else throw new HttpError(404, '없는 동작입니다.');
+        return card;
+      }
+    }
+    if (a === 'settings') {
+      if (!id && m === 'GET') return settings();
+      if (id === 'timeout' && m === 'PUT') {
+        const b = await readJson(req);
+        const v = str(b.value, 'value');
+        if (!(TIMEOUTS as readonly string[]).includes(v)) throw new HttpError(400, `대기 시간은 ${TIMEOUTS.join(', ')} 중 하나입니다.`);
+        await setConfigValue(rt.L.config, 'decision.timeout', v);
+        rt.config.decision.timeout = v as DecisionTimeout;
+        engine.setTimeoutMs(parseDuration(v));
+        broadcast('settings.changed', settings());
+        return settings();
+      }
+    }
+    if (a === 'rules') {
+      if (!id && m === 'GET') return listRules(db, url.searchParams.get('project'));
+      if (!id && m === 'POST') {
+        const b = await readJson(req);
+        const scope = b.scope === 'global' ? 'global' : 'project';
+        const project = scope === 'project' ? getProject(db, str(b.project, 'project')) : null;
+        if (scope === 'project' && !project) throw new HttpError(404, '없는 프로젝트입니다.');
+        return addRule(db, { scope, projectId: project?.id, text: str(b.text, 'text'), origin: 'manual' });
+      }
+      if (id && m === 'PATCH') {
+        const b = await readJson(req);
+        const ok = updateRule(db, id, {
+          text: typeof b.text === 'string' ? b.text : undefined,
+          status: b.status === 'active' || b.status === 'disabled' || b.status === 'proposed' ? b.status : undefined,
+          scope: b.scope === 'global' || b.scope === 'project' ? b.scope : undefined,
+        });
+        if (!ok) throw new HttpError(404, '없는 규칙입니다.');
+        return { ok };
+      }
+      if (id && m === 'DELETE') return { ok: deleteRule(db, id) };
+    }
+    if (a === 'reports' && id && m === 'GET') {
+      const f = path.join(rt.L.reports, path.basename(id), 'report.md');
+      if (!fs.existsSync(f)) throw new HttpError(404, '보고서가 아직 없습니다.');
+      return { markdown: fs.readFileSync(f, 'utf8') };
+    }
+    if (a === 'schedules') {
+      if (!id && m === 'GET') return { schedules: scheduler.list(), next: scheduler.nextRuns() };
+      if (!id && m === 'POST') {
+        const b = await readJson(req);
+        const project = getProject(db, str(b.project, 'project'));
+        if (!project) throw new HttpError(404, '없는 프로젝트입니다.');
+        try { return scheduler.add({ cron: str(b.cron, 'cron'), projectId: project.id, request: str(b.text, 'text') }); }
+        catch (e) { throw new HttpError(400, (e as Error).message); }
+      }
+      if (id && !sub && m === 'DELETE') return { ok: scheduler.remove(id) };
+      if (id && sub === 'run' && m === 'POST') return { jobId: scheduler.fire(id) };
+    }
+    if (a === 'server' && id === 'stop' && m === 'POST') { setTimeout(() => d.onStopRequest?.(), 50); return { ok: true }; }
+    throw new HttpError(404, `없는 API입니다: ${m} ${url.pathname}`);
+  }
+
+  function send(res: ServerResponse, status: number, body: unknown, headers: Record<string, string> = {}): void {
+    const isText = typeof body === 'string';
+    res.writeHead(status, {
+      'Content-Type': isText ? 'text/plain; charset=utf-8' : 'application/json; charset=utf-8',
+      'X-Newai-Server-Version': watcher.bootVersion, 'X-Newai-Code-Version': watcher.diskVersion(),
+      'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff', ...headers,
+    });
+    res.end(isText ? body : JSON.stringify(body));
+  }
+
+  function serveStatic(req: IncomingMessage, res: ServerResponse, url: URL): void {
+    // 처음 한 번 ?token=... 으로 열면 쿠키를 주고 주소에서 토큰을 지운다.
+    const q = url.searchParams.get('token');
+    if (q) {
+      if (q !== token) return send(res, 401, '토큰이 맞지 않습니다. harness open 명령으로 다시 여세요.');
+      return send(res, 302, '', { Location: `/${url.hash}`, 'Set-Cookie': `${COOKIE}=${token}; HttpOnly; SameSite=Strict; Path=/` });
+    }
+    if (!isAuthorized(req, url, token)) {
+      res.writeHead(401, { 'Content-Type': 'text/html; charset=utf-8', 'X-Newai-Server-Version': watcher.bootVersion, 'X-Newai-Code-Version': watcher.diskVersion() });
+      res.end('<!doctype html><meta charset="utf-8"><title>newai</title><p>이 화면은 <code>harness open</code> 명령으로 여세요.</p>');
+      return;
+    }
+    const name = url.pathname === '/' ? 'index.html' : path.basename(url.pathname);
+    const file = path.join(WEB_DIR, name);
+    if (!file.startsWith(WEB_DIR) || !fs.existsSync(file)) return send(res, 404, '없는 파일입니다.');
+    res.writeHead(200, { 'Content-Type': MIME[path.extname(file)] ?? 'application/octet-stream', 'Cache-Control': 'no-store', 'X-Newai-Server-Version': watcher.bootVersion, 'X-Newai-Code-Version': watcher.diskVersion() });
+    fs.createReadStream(file).pipe(res);
+  }
+
+  const server = http.createServer((req, res) => {
+    const url = new URL(req.url ?? '/', `http://127.0.0.1:${port}`);
+    if (url.pathname === '/api/ping') return send(res, 200, health(false));
+    if (!originAllowed(req, port)) return send(res, 403, { error: '다른 사이트에서 온 요청은 받지 않습니다.' });
+    if (!url.pathname.startsWith('/api/')) return serveStatic(req, res, url);
+    if (!isAuthorized(req, url, token)) return send(res, 401, { error: '토큰이 필요합니다.' });
+    api(req, url).then((body) => send(res, 200, body ?? null)).catch((e: Error) => {
+      const status = e instanceof HttpError ? e.status : e instanceof EngineError ? 409 : 500;
+      send(res, status, { error: e.message });
+    });
+  });
+
+  const wss = new WebSocketServer({ noServer: true });
+  server.on('upgrade', (req, socket, head) => {
+    const url = new URL(req.url ?? '/', `http://127.0.0.1:${port}`);
+    if (url.pathname !== '/ws' || !originAllowed(req, port) || !isAuthorized(req, url, token)) { socket.destroy(); return; }
+    wss.handleUpgrade(req, socket, head, (ws) => {
+      clients.add(ws);
+      ws.on('close', () => clients.delete(ws));
+      ws.send(JSON.stringify({ type: 'hello', serverNow: Date.now(), data: { decisions: engine.open(), settings: settings(), health: health(true) } }));
+    });
+  });
+
+  engine.on('created', (c) => broadcast('decision.created', c));
+  engine.on('updated', (c) => broadcast('decision.updated', c));
+  engine.on('resolved', (r) => broadcast('decision.resolved', r.card));
+  queue.on('started', (j) => broadcast('job.updated', getJob(db, j.id)));
+  queue.on('finished', (r) => broadcast('job.updated', { ...getJob(db, r.jobId), humanItems: r.humanItems }));
+  const tick = setInterval(() => broadcast('decision.tick', { open: engine.open().length }), 5000);
+  tick.unref();
+
+  return new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(o.port, o.host ?? '127.0.0.1', () => {
+      const addr = server.address();
+      port = typeof addr === 'object' && addr ? addr.port : o.port;
+      resolve({
+        port, broadcast,
+        close: () => new Promise((r) => {
+          clearInterval(tick);
+          for (const c of clients) c.terminate();
+          wss.close();
+          server.close(() => r());
+          server.closeAllConnections?.();
+        }),
+      });
+    });
+  });
+}

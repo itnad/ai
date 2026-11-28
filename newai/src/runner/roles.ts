@@ -2,7 +2,7 @@
 import fs from 'node:fs';
 import { parseDocument } from 'yaml';
 import { z } from 'zod';
-import { ConfigError, formatIssues } from '../core/config.ts';
+import { ConfigError, formatIssues, KO_ERRORS } from '../core/config.ts';
 
 z.config(z.locales.ko());
 
@@ -38,7 +38,7 @@ export type RolesFile = z.infer<typeof RolesSchema>;
 export function parseRoles(text: string, file = 'roles.yaml'): RolesFile {
   const doc = parseDocument(text);
   if (doc.errors.length) throw new ConfigError(file, doc.errors.map((e) => `YAML 문법 오류(${e.linePos?.[0]?.line ?? '?'}번째 줄): ${e.code}`));
-  const r = RolesSchema.safeParse(doc.toJS() ?? {});
+  const r = RolesSchema.safeParse(doc.toJS() ?? {}, { error: KO_ERRORS });
   if (!r.success) throw new ConfigError(file, formatIssues(r.error.issues));
   return r.data;
 }

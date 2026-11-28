@@ -10,7 +10,9 @@
 | Claude 연결 | `@anthropic-ai/claude-agent-sdk`, 기본 인증은 로그인된 Claude Code(설정으로 API 키 전환) | `canUseTool`, 훅, `resume`, `maxBudgetUsd`, 사용량 조회를 모두 제공(실측 확인) |
 | 저장소 | SQLite (`node:sqlite`) | 파일 하나, 트랜잭션, 재시작 후 유지. WAL 모드. 실험 기능 경고가 화면에 섞이지 않도록 처음 쓸 때 불러온다 |
 | 서버 | `node:http` + `ws`(WebSocket) | 의존성 최소. REST + 실시간 이벤트 |
-| 웹 화면 | Preact + Vite 빌드 결과를 서버가 정적 제공 | 가볍고 키보드 조작 구현이 쉽다. 외부 CDN 없이 동작 |
+| 웹 화면 | 빌드 없는 HTML·CSS·JavaScript 모듈(`src/web/`)을 서버가 정적 제공 | 빌드 결과와 소스가 어긋날 일이 없고 외부 CDN 없이 동작. 키보드 조작은 직접 구현 |
+| cron | `croner` | 시간대 지원, 겹쳐 실행 방지 |
+| 웹 확인 | `playwright-core`(설치된 Chromium, 없으면 Chrome·Edge) | 브라우저를 따로 내려받지 않음 |
 | 설정 형식 | YAML (`yaml`), 검증은 `zod` 4 | 사람이 고치기 쉽다. zod 4의 한국어 오류 문구로 잘못된 값과 오타 키를 바로 알린다. 고칠 때 주석을 지키는 문서 API를 쓴다 |
 | 스케줄 | `croner` | cron 식, 시간대 지원 |
 | 웹 확인 | Playwright (Chromium) | 가려진 요소 클릭 오류를 기본 제공(실측 확인) |
@@ -217,6 +219,13 @@ SDK의 `env` 옵션은 기존 환경과 합쳐지지 않고 통째로 바뀐다.
 - 포트: `config.yaml`의 고정 포트(기본 47321). 포트 파일은 보조 수단이며 임시 파일에 쓰고 rename(원자적), 읽기는 EBUSY/EPERM 시 50ms부터 최대 2초 재시도.
 - 코드 버전: 시작 시 `INSTALL_DIR`의 코드 파일 해시(또는 `git rev-parse HEAD` + 변경분 해시)를 계산. 10초마다 다시 계산해 바뀌면 "재시작 대기"로 표시하고, 실행 중 작업이 없을 때 새 서버를 띄운 뒤 자신은 종료.
 - 클라이언트는 모든 요청에 `X-Newai-Client-Version`을 보내고, 응답의 `X-Newai-Server-Version`과 디스크 코드 버전을 비교해 다르면 경고하고 재시작을 요청한다(N2).
+
+## 14-1. ④ 단계에서 정한 것
+- 서버를 닫을 때 결정 카드 타이머를 멈춘다(카드는 DB에 남고 다음 시작 때 되살아남). 열린 타이머가 프로세스 종료를 막던 문제를 시험에서 발견해 고쳤다.
+- 코드 변경을 감지하면 새 작업 시작을 멈추고(요청은 DB에 저장만), 실행 중인 작업이 모두 끝나면 새 서버 프로세스를 띄우고 자신은 끝난다.
+- 대시보드 첫 접속은 `harness open`이 주는 `?token=` 주소로 한다. 서버가 HttpOnly·SameSite=Strict 쿠키를 주고 주소에서 토큰을 지운다.
+- zod 전역 언어 설정을 다른 패키지가 바꿀 수 있어, 검증할 때마다 한국어 오류 문구를 넘긴다.
+- 에이전트에게 `check-web` 절대 경로 명령을 알려 준다. 에이전트가 하네스 자신의 설정·서버를 바꾸는 `harness config set`, `bridge`, `autostart`, `stop` 등은 사람 승인이다.
 
 ## 15. 화면
 

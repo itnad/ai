@@ -43,6 +43,8 @@ export interface RunnerDeps {
   tail: TailConverter;
   agentEnv: Record<string, string>;
   envSummary?: string;
+  /** 에이전트에게 알려 줄 check-web 명령 */
+  checkWebCmd?: string;
   clock?: Clock;
   onEvent?: (e: RunnerEvent) => void;
 }
@@ -132,7 +134,7 @@ export class Runner {
       impl: phase('implementer', opts.recovering ? job.sessionId : null),
       pctx: {
         language, rules: activeRules(db, project.id), cancelled: cancelledUnanswered(db, project.id),
-        history: recentHistory(db, project.id, config.projects.history_items), env: this.d.envSummary ?? '', scratch,
+        history: recentHistory(db, project.id, config.projects.history_items), env: this.d.envSummary ?? '', scratch, checkWeb: this.d.checkWebCmd,
       },
     };
     setJobStatus(db, jobId, 'running');

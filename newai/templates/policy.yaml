@@ -35,6 +35,8 @@ bash:
   - { level: wait,  match: '(^|[\s;&|(`])(ssh|scp|sftp|rsync|ftp|nc|ncat|telnet)(?=\s|$)', reason: '외부 통신' }
   - { level: wait,  match: '\b(npm|pnpm|yarn|bun)\s+(install|i|add|ci)\b|\bnpx\b|\bpip3?\s+install\b|\buv\s+(pip|add)\b|\bcargo\s+(install|add)\b|\bgo\s+(get|install)\b', reason: '패키지 내려받기(외부 통신)' }
   - { level: wait,  match: '\bgit\s+(clone|fetch|pull|submodule\s+update)\b', reason: '원격 저장소 통신' }
+  - { level: wait,  match: '\bcheck-web\b.*--allow-external', reason: '이 PC 밖 주소 웹 확인(외부 통신)' }
+  - { level: human, match: '\bharness(\.js)?["'']?\s+(config\s+set|bridge|autostart|stop|serve|start)\b', reason: '하네스 자신의 설정·서버를 바꾸는 명령' }
 
 files:
   write_outside_workdir: wait

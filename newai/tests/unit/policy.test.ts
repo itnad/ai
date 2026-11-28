@@ -54,6 +54,15 @@ const BASH: [string, Level][] = [
   ['cat ~/.ssh/id_rsa.pub', 'allow'],
   ['echo hi > /opt/newai/src/x.ts', 'human'],
   ['sed -i s/a/b/ /home/u/.newai/policy.yaml', 'human'],
+  ['node /opt/x/bin/harness.js check-web http://localhost:3000 --click "#a"', 'allow'],
+  ['harness check-web https://example.com --allow-external', 'wait'],
+  ['harness config set decision.timeout 20s', 'human'],
+  ['node "/opt/x/bin/harness.js" bridge install', 'human'],
+  ['harness status', 'allow'],
+  ['node /opt/newai/bin/harness.js check-web http://localhost:5173 --expect body', 'allow'],
+  ['"/usr/bin/node" "/opt/newai/bin/harness.js" check-web http://127.0.0.1:3000 --screenshot /tmp/s/a.png', 'allow'],
+  ['node /opt/newai/bin/harness.js config set decision.timeout 20s', 'human'],
+  ['cat /opt/newai/src/core/paths.ts > /tmp/x', 'human'],
 ];
 
 for (const [cmd, expected] of BASH) {

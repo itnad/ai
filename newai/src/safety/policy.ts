@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { parseDocument } from 'yaml';
 import { z } from 'zod';
-import { formatIssues } from '../core/config.ts';
+import { formatIssues, KO_ERRORS } from '../core/config.ts';
 import { isInside, normPath } from '../core/normPath.ts';
 
 z.config(z.locales.ko());
@@ -91,6 +91,7 @@ export class Policy {
   private readonly protectedPaths: string[];
   private readonly secretRes: RegExp[];
   private readonly secretExcludeRes: RegExp[];
+  private readonly harnessBin: string;
 
   constructor(file: PolicyFile, ctx: PolicyContext, source = 'policy.yaml') {
     this.file = file;
@@ -107,6 +108,7 @@ export class Policy {
       if (bad) { problems.push(`protected_paths.${idx}: 알 수 없는 변수 \${${bad}}`); return []; }
       return [normPath(v, { platform: this.platform })];
     });
+    this.harnessBin = normPath(path.join(ctx.installDir, 'bin', 'harness.js'), { platform: this.platform, realpath: false });
     const ci = this.platform === 'win32';
     this.secretRes = file.secret_files.map((g) => globToRegExp(g, ci));
     this.secretExcludeRes = file.secret_files_exclude.map((g) => globToRegExp(g, ci));
@@ -116,7 +118,7 @@ export class Policy {
   static parse(text: string, ctx: PolicyContext, source = 'policy.yaml'): Policy {
     const doc = parseDocument(text);
     if (doc.errors.length) throw new PolicyError(source, doc.errors.map((e) => `YAML 문법 오류(${e.linePos?.[0]?.line ?? '?'}번째 줄): ${e.code}`));
-    const r = PolicySchema.safeParse(doc.toJS() ?? {});
+    const r = PolicySchema.safeParse(doc.toJS() ?? {}, { error: KO_ERRORS });
     if (!r.success) throw new PolicyError(source, formatIssues(r.error.issues));
     return new Policy(r.data, ctx, source);
   }
@@ -153,7 +155,10 @@ export class Policy {
     }
     // 명령 안에 보호 경로나 비밀 파일 이름이 있으면 사람 승인
     const flat = cmd.replace(/\\/g, '/');
-    const hay = this.platform === 'win32' ? flat.toLowerCase() : flat;
+    let hay = this.platform === 'win32' ? flat.toLowerCase() : flat;
+    // 하네스 명령(check-web 등)을 절대 경로로 실행하는 것은 하네스 코드를 바꾸는 것이 아니다.
+    // 하네스 설정을 바꾸는 하위 명령은 policy.yaml의 별도 규칙이 잡는다.
+    if (this.harnessBin) hay = hay.split(this.harnessBin).join('<harness>');
     for (const pp of this.protectedPaths) {
       if (hay.includes(pp)) { matches.push({ level: this.file.files.write_protected, reason: `보호 경로(${pp})가 명령에 들어 있음`, source: 'protected_paths' }); break; }
     }

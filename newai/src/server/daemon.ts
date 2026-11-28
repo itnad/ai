@@ -1,0 +1,96 @@
+// 서버 프로세스 조립: 런타임 + 큐 + cron + 코드 버전 감시 + HTTP/WebSocket.
+// 코드가 바뀌면 새 작업 시작을 멈추고, 실행 중인 작업이 모두 끝나면 새 서버로 바꾼다.
+import fs from 'node:fs';
+import path from 'node:path';
+import { JobQueue } from '../queue/queue.ts';
+import { Scheduler } from '../queue/scheduler.ts';
+import { createRuntime, type Runtime, type RuntimeOptions } from '../runtime.ts';
+import { ensureToken } from './auth.ts';
+import { startServer, type NewaiServer } from './http.ts';
+import { spawnDetachedServer, VersionWatcher, writePortFile } from './lifecycle.ts';
+
+export interface DaemonOptions extends RuntimeOptions {
+  port?: number;
+  /** 코드 버전 확인 간격(ms). 기본 10초 */
+  versionIntervalMs?: number;
+  /** 큐 확인 간격(ms). 기본 1초 */
+  queueIntervalMs?: number;
+  /** 재시작 방법. 기본: 새 서버를 분리 실행하고 이 프로세스는 끝남. 시험에서는 바꿔 끼운다. */
+  onRestart?: (d: Daemon) => void | Promise<void>;
+  log?: (msg: string) => void;
+}
+
+export interface Daemon {
+  rt: Runtime;
+  queue: JobQueue;
+  scheduler: Scheduler;
+  watcher: VersionWatcher;
+  server: NewaiServer;
+  token: string;
+  restartPending: () => boolean;
+  close: () => Promise<void>;
+}
+
+export async function startDaemon(o: DaemonOptions = {}): Promise<Daemon> {
+  const log = o.log ?? ((m: string) => process.stdout.write(`[${new Date().toISOString()}] ${m}\n`));
+  const rt = await createRuntime(o);
+  const token = ensureToken(rt.L.tokenFile);
+  const watcher = new VersionWatcher(rt.paths.installDir);
+  const queue = new JobQueue({ db: rt.db, runner: rt.runner, maxConcurrent: rt.config.runner.max_concurrent });
+  const scheduler = new Scheduler({ db: rt.db, onJob: () => queue.tick() });
+  let pending = false;
+  let closed = false;
+
+  const daemon: Daemon = {
+    rt, queue, scheduler, watcher, token, server: undefined as unknown as NewaiServer,
+    restartPending: () => pending,
+    close: async () => {
+      if (closed) return;
+      closed = true;
+      watcher.stop();
+      scheduler.stop();
+      queue.close();
+      rt.engine.shutdown();
+      await daemon.server.close();
+      try { fs.rmSync(rt.L.portFile, { force: true }); } catch { /* 이미 없음 */ }
+      rt.db.close();
+    },
+  };
+
+  daemon.server = await startServer({
+    rt, queue, scheduler, watcher, token,
+    status: () => ({ restartPending: pending }),
+    onStopRequest: () => { log('중지 요청을 받았습니다.'); void daemon.close().then(() => process.exit(0)); },
+  }, { port: o.port ?? rt.config.server.port, host: rt.config.server.host });
+
+  await writePortFile(rt.L.portFile, { port: daemon.server.port, pid: process.pid, version: watcher.bootVersion, home: rt.paths.home, startedAt: new Date().toISOString() });
+
+  const restart = async () => {
+    log(`코드가 바뀌어 서버를 다시 시작합니다(${watcher.bootVersion} → ${watcher.diskVersion()}).`);
+    if (o.onRestart) return o.onRestart(daemon);
+    const port = daemon.server.port;
+    await daemon.close();
+    spawnDetachedServer({ installDir: rt.paths.installDir, home: rt.paths.home, port, logDir: rt.L.logs });
+    process.exit(0);
+  };
+  const maybeRestart = () => { if (pending && queue.activeCount === 0 && !closed) void restart(); };
+
+  watcher.on('changed', (_old, now) => {
+    if (pending) return;
+    pending = true;
+    log(`코드 변경 감지(${now}). 실행 중인 작업 ${queue.activeCount}개가 끝나면 재시작합니다.`);
+    queue.pause();
+    daemon.server.broadcast('server.restart_pending', { serverVersion: watcher.bootVersion, codeVersion: now, activeJobs: queue.activeJobIds() });
+    maybeRestart();
+  });
+  queue.on('idle', maybeRestart);
+  queue.on('error', (id, e) => log(`작업 ${id} 하네스 오류: ${e.message}`));
+
+  const recovered = queue.start(o.queueIntervalMs ?? 1000);
+  if (recovered.length) log(`중단됐던 작업 ${recovered.length}개를 이어 갑니다: ${recovered.join(', ')}`);
+  scheduler.start();
+  watcher.start(o.versionIntervalMs ?? (Number(process.env.NEWAI_VERSION_INTERVAL_MS) || 10_000));
+  log(`newai 서버 시작: http://127.0.0.1:${daemon.server.port} (코드 버전 ${watcher.bootVersion}, 데이터 ${rt.paths.home})`);
+  fs.mkdirSync(path.dirname(rt.L.portFile), { recursive: true });
+  return daemon;
+}
