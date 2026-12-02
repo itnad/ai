@@ -27,6 +27,8 @@
 
 ## 처음 설정 (한 번만)
 
+가입할 서비스, 설정값, 환경변수를 한눈에 보려면 [SETUP-CHECKLIST.md](SETUP-CHECKLIST.md) 를 함께 보세요.
+
 준비물: Supabase 계정, Cloudflare 계정, Node.js 20 이상이 설치된 PC.
 
 ### 1. Supabase

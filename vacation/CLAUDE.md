@@ -42,6 +42,7 @@
 - `src/app/admin/export/route.js` : 엑셀(CSV, UTF-8 BOM) 다운로드
 - `src/app/api/health/route.js` : 상태 확인 (DB 조회 포함)
 - `DEPLOY.md` : 배포 결정 기록과 설정 절차
+- `SETUP-CHECKLIST.md` : 가입할 서비스, 설정값, 환경변수 점검표. 환경변수나 외부 설정을 추가·변경하면 이 문서도 함께 고친다
 
 ## 주의사항
 - 스키마를 바꾸면 `db/schema.sql` 을 idempotent 하게 유지하고 README 에 이행 SQL 을 적는다.

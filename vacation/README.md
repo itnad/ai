@@ -24,6 +24,7 @@
 ## 처음 설정하기
 
 배포는 **Cloudflare Workers + Supabase 무료 요금제** 조합으로 합니다. 결정 이유와 상세 절차는 [DEPLOY.md](DEPLOY.md) 에 있습니다.
+가입할 서비스와 어디에 어떤 값을 넣는지는 [SETUP-CHECKLIST.md](SETUP-CHECKLIST.md) 에 점검표로 정리했습니다.
 
 ### 1. 데이터베이스와 배포
 1. Supabase 프로젝트를 만들고 `db/schema.sql` 을 실행합니다.
