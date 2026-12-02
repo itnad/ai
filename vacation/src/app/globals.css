@@ -236,9 +236,9 @@ details summary { cursor: pointer; color: var(--muted); font-weight: 600; }
   .show-sm { display: block; }
   .show-sm-inline { display: inline; }
 
-  /* 관리자 머리글: 제목·로그아웃 한 줄, 메뉴는 아래 4칸 */
+  /* 관리자 머리글: 제목·로그아웃 한 줄, 메뉴는 아래 3칸 */
   .admin-head { grid-template-columns: 1fr auto; gap: 8px 12px; }
-  .admin-head .nav { grid-column: 1 / -1; grid-row: 2; display: grid; grid-template-columns: repeat(4, 1fr); gap: 4px; }
+  .admin-head .nav { grid-column: 1 / -1; grid-row: 2; display: grid; grid-template-columns: repeat(3, 1fr); gap: 4px; }
   .admin-head .nav a { text-align: center; padding: 8px 2px; font-size: 14px; }
 
   /* 도구 막대: 한 줄에 한 묶음씩, 꽉 채워서 */
