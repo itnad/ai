@@ -16,6 +16,10 @@ import type { Scheduler } from '../queue/scheduler.ts';
 import type { Runtime } from '../runtime.ts';
 import { COOKIE, isAuthorized, originAllowed } from './auth.ts';
 import type { VersionWatcher } from './lifecycle.ts';
+import type { MessageLog } from './messages.ts';
+import { activeJobInConversation, createConversation, getConversation, latestConversation, listConversations, listMessages, touchConversation } from '../queue/conversations.ts';
+import { allFlags, setFlag, type FlagName } from '../core/flags.ts';
+import { dailyReport } from './daily.ts';
 
 const WEB_DIR = fileURLToPath(new URL('../web/', import.meta.url));
 const MIME: Record<string, string> = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.svg': 'image/svg+xml' };
@@ -29,6 +33,7 @@ export interface ServerDeps {
   /** 서버 상태(재시작 대기 등)를 알려 준다 */
   status: () => { restartPending: boolean };
   onStopRequest?: () => void;
+  messages?: () => MessageLog | null;
 }
 
 export interface NewaiServer {
@@ -84,6 +89,66 @@ export function startServer(d: ServerDeps, o: { port: number; host?: string }): 
     const parts = url.pathname.split('/').filter(Boolean).slice(1); // 'api' 뒤
     const [a, id, sub] = parts;
     if (a === 'health') return health(true);
+    if (a === 'projects' && id && m === 'PATCH') {
+      const b = await readJson(req);
+      const p = getProject(db, id);
+      if (!p) throw new HttpError(404, '없는 프로젝트입니다.');
+      if (typeof b.commitEnabled === 'boolean') db.prepare('UPDATE projects SET commit_enabled = ? WHERE id = ?').run(b.commitEnabled ? 1 : 0, p.id);
+      if (typeof b.language === 'string') db.prepare('UPDATE projects SET language = ? WHERE id = ?').run(b.language || null, p.id);
+      return getProject(db, p.id);
+    }
+    if (a === 'conversations') {
+      const pname = url.searchParams.get('project');
+      const project = pname ? getProject(db, pname) : null;
+      if (pname && !project) throw new HttpError(404, '없는 프로젝트입니다.');
+      if (!id && m === 'GET') return listConversations(db, project?.id);
+      if (id === 'latest' && m === 'GET') return latestConversation(db, project?.id);
+      if (!id && m === 'POST') {
+        const b = await readJson(req);
+        const pn = typeof b.project === 'string' && b.project ? b.project : null;
+        const p = pn ? getProject(db, pn) ?? createProject(db, rt.L.projects, pn) : listProjects(db).at(-1) ?? createProject(db, rt.L.projects, 'default');
+        return createConversation(db, p.id);
+      }
+      if (id && sub === 'messages' && m === 'GET') {
+        if (!getConversation(db, id)) throw new HttpError(404, '없는 대화입니다.');
+        return listMessages(db, id, { after: Number(url.searchParams.get('after') ?? 0), limit: Number(url.searchParams.get('limit') ?? 300) });
+      }
+      if (id && !sub && m === 'GET') {
+        const c = getConversation(db, id);
+        if (!c) throw new HttpError(404, '없는 대화입니다.');
+        return { ...c, project: getProject(db, c.projectId), activeJob: activeJobInConversation(db, id) };
+      }
+    }
+    if (a === 'chat' && m === 'POST') {
+      // 대화에 요청을 넣는다. 이 대화에 진행 중인 작업이 있으면 그 뒤로 예약한다.
+      const b = await readJson(req);
+      const text = str(b.text, 'text');
+      let conv = typeof b.conversation === 'string' ? getConversation(db, b.conversation) : null;
+      if (!conv) {
+        const pn = typeof b.project === 'string' && b.project ? b.project : null;
+        const p = pn ? getProject(db, pn) ?? createProject(db, rt.L.projects, pn) : listProjects(db).at(-1) ?? createProject(db, rt.L.projects, 'default');
+        conv = latestConversation(db, p.id) ?? createConversation(db, p.id);
+      }
+      const active = activeJobInConversation(db, conv.id);
+      const job = createJob(db, { projectId: conv.projectId, request: text, kind: b.kind === 'pipeline' ? 'pipeline' : 'chat', afterJobId: active, conversationId: conv.id });
+      touchConversation(db, conv.id, { title: text.slice(0, 60) });
+      const log = d.messages?.();
+      log?.add(conv.id, 'user', b.kind === 'pipeline' ? `/p ${text}` : text, job.id);
+      if (active) log?.add(conv.id, 'system', `앞 작업(${active})이 끝나면 실행하도록 예약했습니다.`, job.id);
+      broadcast('job.updated', job);
+      queue.tick();
+      return { conversation: getConversation(db, conv.id), job, reserved: !!active };
+    }
+    if (a === 'flags') {
+      if (m === 'GET') return allFlags(db);
+      if (m === 'PUT') {
+        const b = await readJson(req);
+        for (const k of ['clarify', 'careful'] as FlagName[]) if (typeof b[k] === 'boolean') setFlag(db, k, b[k] as boolean);
+        broadcast('settings.changed', { ...settings(), flags: allFlags(db) });
+        return allFlags(db);
+      }
+    }
+    if (a === 'reports' && id === 'daily' && m === 'GET') return { markdown: dailyReport(rt, url.searchParams.get('date')) };
     if (a === 'projects' && !id) {
       if (m === 'GET') return listProjects(db);
       if (m === 'POST') { const b = await readJson(req); return createProject(db, rt.L.projects, str(b.name, 'name')); }
@@ -145,7 +210,13 @@ export function startServer(d: ServerDeps, o: { port: number; host?: string }): 
       }
     }
     if (a === 'rules') {
-      if (!id && m === 'GET') return listRules(db, url.searchParams.get('project'));
+      if (!id && m === 'GET') {
+        const pn = url.searchParams.get('project');
+        if (!pn) return listRules(db);
+        const p = getProject(db, pn);
+        if (!p) throw new HttpError(404, '없는 프로젝트입니다.');
+        return listRules(db, p.id);
+      }
       if (!id && m === 'POST') {
         const b = await readJson(req);
         const scope = b.scope === 'global' ? 'global' : 'project';

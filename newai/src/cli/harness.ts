@@ -39,6 +39,7 @@ const HELP = `사용법: harness <명령> [옵션]
   status                         서버·작업·결정 카드·코드 버전 상태
   open [--print]                 대시보드를 브라우저로 열기(--print는 주소만 출력)
   check-web <주소> [동작...]     실제 브라우저로 웹 화면 확인(자세히: harness check-web --help)
+  keytest                        누른 키의 바이트와 해석 결과 보기(화살표 문제 진단)
   help                           이 도움말
 
 공통 옵션
@@ -290,6 +291,7 @@ export async function main(argv: string[]): Promise<number> {
       case 'stop': return await stopServer(a);
       case 'status': return await status(a);
       case 'open': return await openDashboard(a);
+      case 'keytest': { const { keytest } = await import('../tui/keytest.ts'); return await keytest(); }
       case undefined: case 'help': case '--help': out(HELP); return 0;
     }
     err(`알 수 없는 명령입니다: ${a._.join(' ')}\n`);

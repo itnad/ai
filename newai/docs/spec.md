@@ -163,7 +163,9 @@ servers:
 | rules | id, scope(project/global), project_id, text, origin(auto/manual), status(active/proposed/disabled), created_at |
 | project_history | id, project_id, job_id, summary, pending_items, cancelled_unanswered |
 | schedules | id, cron, kind, payload, enabled, last_run_at |
-| kv | key, value (서버 내부 상태). 대기 시간 같은 전역 설정은 DB가 아니라 `config.yaml` 하나에 저장한다 |
+| conversations (v2) | id, project_id, title, last_session_id(이어 쓸 구현 세션), created_at, updated_at |
+| messages (v2) | id, conversation_id, job_id, role(user/assistant/system/card), text, ts |
+| kv | key, value (서버 내부 상태, `flag.clarify`·`flag.careful`). 대기 시간 같은 전역 설정은 DB가 아니라 `config.yaml` 하나에 저장한다 |
 
 ## 5. HTTP API (127.0.0.1)
 
@@ -174,6 +176,13 @@ servers:
 | GET | /api/ping | 토큰 없이 살아 있는지만(서버·코드 버전 포함) |
 | GET | /api/health | 상태, 서버 버전, 디스크 코드 버전, 재시작 대기 여부, 실행 중 작업, 열린 카드 수 |
 | GET·POST | /api/projects | 프로젝트 목록·만들기 |
+| PATCH | /api/projects/:이름 | `{commitEnabled, language}` |
+| GET·POST | /api/conversations(?project=) | 대화 목록·새 대화 |
+| GET | /api/conversations/latest(?project=) | 가장 최근 대화 |
+| GET | /api/conversations/:id, /api/conversations/:id/messages?after= | 대화 정보(진행 중 작업 포함)·메시지 |
+| POST | /api/chat | `{conversation?, project?, text, kind?}` 대화에 요청. 진행 중 작업이 있으면 그 뒤로 예약(`reserved: true`) |
+| GET·PUT | /api/flags | `{clarify, careful}` |
+| GET | /api/reports/daily(?date=) | 일일 보고서(파일로도 저장) |
 | POST | /api/jobs | 요청 등록 `{text, project?, kind?, after?}`. 프로젝트가 없으면 만든다 |
 | GET | /api/jobs?status= | 목록 |
 | GET | /api/jobs/:id | 상세 + 이벤트 |
@@ -193,7 +202,7 @@ servers:
 | POST | /api/server/stop | 서버 끝내기 |
 
 ### WebSocket `/ws` 이벤트
-`job.updated`, `job.log`(SDK 메시지 요약), `decision.created`, `decision.tick`(5초마다 남은 시간), `decision.resolved`, `settings.changed`, `server.restart_pending`.
+`message.created`(대화 메시지), `job.updated`, `job.log`(SDK 메시지 요약), `decision.created`, `decision.tick`(5초마다 남은 시간), `decision.resolved`, `settings.changed`, `server.restart_pending`.
 
 ## 6. 결정 카드 형식
 ```json
@@ -273,7 +282,11 @@ AskUserQuestion의 여러 질문은 질문마다 카드를 하나씩 만든다. 
 | /stop [작업ID] | 작업 중지 |
 | /exit | 화면 종료(서버와 큐는 계속) |
 
-결정 카드 키: ↑↓ 또는 j/k 이동, 1~3 바로 고르기, Enter 확정, p 골라 두기, i 직접 입력, Space 타이머 멈춤/재개.
+결정 카드 키: ↑↓ 또는 j/k 이동, 1~3 바로 고르기, Enter 확정, p 골라 두기, i 직접 입력, Space 타이머 멈춤/재개, [ ] 카드 바꾸기, Tab·Esc 입력 줄과 카드 사이 초점 이동.
+입력 줄: ↑↓·Ctrl+P/N 이전 요청, Ctrl+U 지우기, Ctrl+W 단어 지우기, Ctrl+C 입력 지우기(비어 있으면 화면 닫기).
+
+`newai [--project 이름] [--home 폴더]`: 서버가 없으면 뒤에서 켜고 화면을 연다. `newai --send "요청"`: 화면 없이 요청만 넣는다(스크립트용).
+`/rules` 하위 명령: `add 글`, `off ID`, `on ID`, `rm ID`, `promote ID`(전체 적용). `/report daily`는 일일 보고서.
 
 ### 7.2 `harness` 관리 명령
 | 명령 | 동작 | 종료 코드 |
@@ -285,7 +298,7 @@ AskUserQuestion의 여러 질문은 질문마다 카드를 하나씩 만든다. 
 | run "요청" [--project 이름 / --workdir 폴더] [--model 모델] | 요청 하나를 이 창에서 끝까지 실행(서버 없이). 결정 카드는 대기 시간 후 자동 선택. `--model`은 모든 역할을 그 모델로(설정 파일은 그대로) | 0 완료, 1 그 외 |
 | config get/set <키> [값] | 설정 조회·변경(검증 후 저장, 주석 유지) | 1 검증 실패 |
 | check-web URL [옵션] | 7.3 | 0 통과, 2 사용 오류, 3 기대 실패, 4 접속 실패 |
-| keytest | 키 입력 바이트 표시 | |
+| keytest | 누른 키의 바이트(16진수)와 해석 결과 표시, q로 끝 | |
 | clean [--dry-run] | 정리 대상 목록 → 확인 후 삭제 | |
 | bridge install / uninstall | 확인 후 전역 Claude Code 설정 변경 | |
 | hook | 브리지 훅 실행(설정에서 호출) | |
@@ -330,6 +343,8 @@ harness check-web http://127.0.0.1:5173 \
 | 웹(④) | `npm run e2e:dashboard`: 대시보드 카드 키보드(↑↓ j k Enter p Space i [ ])·마우스 조작, 대기 시간 변경 즉시 반영, 휴대폰 크기, 토큰 없는 접근, check-web 종료 코드, 코드 변경 시 실제 재시작 | `harness check-web`, 실제 서버 프로세스 | 16개 확인 통과 |
 | 실제 E2E(②) | `npm run e2e:decision`: 임시 데이터 폴더, 대기 20초, Haiku | 실제 Claude | 질문 카드가 20초 뒤 자동 결정, 직접 push와 스크립트 안 push 모두 원격에 도달하지 않음 |
 | 실제 E2E(③) | `npm run e2e:runner`: 첫 구현 세션을 10초 뒤 일부러 끊음 | 실제 Claude | 네트워크 중단 기록, 같은 세션으로 이어감, 독립 테스트 통과 |
-| 실제 E2E | 시험용 하네스(다른 포트·임시 NEWAI_HOME), 짧은 요청 | 실제 Claude | 첫 요청으로 웹 화면 + check-web + 한국어 보고 |
+| 터미널(⑤) | `npm run e2e:tui`: 실제 `newai`를 가짜 TTY로. 요청, 예약, 화살표(CSI·옛 Windows 표기)·대체 키, 직접 입력, 명령 13종, 닫고 다시 열기, 앞 세션 이어 쓰기, 지우기 시퀀스 없음 | node-pty | 21개 확인 통과 |
+| 웹 대화(⑤) | `npm run e2e:webchat`: 요청·카드 키보드·예약·명령·새로 고침 후 기록 | check-web | 5개 확인 통과 |
+| 완료 기준 1(⑤) | `npm run e2e:first`: `newai`에 요청 하나만 넣고 손대지 않음 | 실제 Claude(Haiku) | 웹 화면 자동 선택, HTML 생성, 브라우저 확인, 독립 테스트 통과, 한국어 보고, 사람 답 0번, 커밋 없음 |
 | 역할 비교 | 같은 요청을 `single`과 `auto`로 실행 | 장시간 시나리오 안 | 비용·시간·검증 통과율 표 |
 | 장시간 | 1~2시간 무인: 파이프라인 + 후속 요청 + 일부러 낸 중단(서버 강제 종료, 네트워크 차단, 비용 한도, 가짜 사용량 한도) | 스크립트 | 모두 이어 감, 보고서에 "사람이 확인할 항목" |

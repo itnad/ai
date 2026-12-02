@@ -32,7 +32,7 @@ export function parseVerdicts(text: string): Verdicts {
   for (const raw of text.split(/\r?\n/)) {
     const line = raw.replace(/^[\s>*\-#|]+/, '').replace(/\*\*/g, '').trim();
     let m;
-    if ((m = /^기준\s*[:：]\s*(.+)$/.exec(line))) name = m[1].trim();
+    if ((m = /^기준\s*\d*\s*[:：.)]\s*(.+)$/.exec(line))) name = m[1].trim();
     else if ((m = /^종합\s*판정\s*[:：]\s*(통과|실패)/.exec(line))) overall = m[1] === '통과' ? 'pass' : 'fail';
     else if ((m = /^판정\s*[:：]\s*(통과|실패)/.exec(line))) { criteria.push({ name: name || `기준 ${criteria.length + 1}`, pass: m[1] === '통과' }); name = ''; }
   }

@@ -29,14 +29,28 @@ test('데이터베이스: 표 생성, 다시 열어도 그대로', () => {
   const f = path.join(tmp('newai-db-'), 'newai.db');
   const db = openDb(f);
   const tables = listTables(db);
-  for (const t of ['projects', 'jobs', 'sessions', 'events', 'decisions', 'interruptions', 'rules', 'project_history', 'schedules', 'kv']) assert.ok(tables.includes(t), t);
+  for (const t of ['projects', 'jobs', 'sessions', 'events', 'decisions', 'interruptions', 'rules', 'project_history', 'schedules', 'kv', 'conversations', 'messages']) assert.ok(tables.includes(t), t);
   db.prepare("INSERT INTO jobs(id, kind, request, status, created_at) VALUES ('j1','chat','테스트','queued','2026-11-27')").run();
   db.close();
   const db2 = openDb(f);
   assert.equal((db2.prepare('SELECT count(*) AS n FROM jobs').get() as { n: number }).n, 1);
-  assert.equal((db2.prepare('PRAGMA user_version').get() as { user_version: number }).user_version, 1);
+  assert.equal((db2.prepare('PRAGMA user_version').get() as { user_version: number }).user_version, 2);
   assert.throws(() => db2.prepare("INSERT INTO jobs(id, kind, request, status, created_at) VALUES ('j2','chat','x','이상한상태','t')").run());
   db2.close();
+});
+
+test('데이터베이스: v1에서 v2로 자동 이전(기존 작업 보존)', async () => {
+  const f = path.join(tmp('newai-db-mig-'), 'newai.db');
+  const { DatabaseSync } = await import('node:sqlite');
+  const old = new DatabaseSync(f);
+  old.exec(fs.readFileSync(path.join(import.meta.dirname, '../../src/db/schema.sql'), 'utf8'));
+  old.exec('PRAGMA user_version = 1');
+  old.prepare("INSERT INTO jobs(id, kind, request, status, created_at) VALUES ('j1','chat','옛 작업','done','2026-11-27')").run();
+  old.close();
+  const db = openDb(f);
+  assert.equal((db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version, 2);
+  assert.deepEqual({ ...(db.prepare('SELECT request, conversation_id FROM jobs').get() as object) }, { request: '옛 작업', conversation_id: null });
+  db.close();
 });
 
 test('코드 버전은 내용이 바뀌면 바뀐다', () => {

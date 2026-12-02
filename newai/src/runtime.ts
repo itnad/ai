@@ -7,6 +7,7 @@ import { loadConfig, parseDuration, type Config } from './core/config.ts';
 import { detectEnv, summarizeEnv } from './core/env-detect.ts';
 import { ensureHome, getPaths, layout, type HomeLayout, type Paths } from './core/paths.ts';
 import { openDb } from './db/db.ts';
+import { getFlag } from './core/flags.ts';
 import { ClaudeScorer } from './decision/claudeScorer.ts';
 import { DecisionEngine } from './decision/engine.ts';
 import type { Scorer } from './decision/scorer.ts';
@@ -49,6 +50,8 @@ export async function createRuntime(o: RuntimeOptions = {}): Promise<Runtime> {
   const L = layout(paths.home);
   const config = loadConfig(L.config);
   const roles = loadRoles(L.roles);
+  // 시험용: 환경 변수로도 모델을 바꿀 수 있다(뒤에서 켜지는 서버에 전달하려고). 설정 파일은 그대로.
+  if (!o.modelOverride && process.env.NEWAI_MODEL_OVERRIDE) o = { ...o, modelOverride: process.env.NEWAI_MODEL_OVERRIDE };
   if (o.modelOverride) {
     config.runner.model = o.modelOverride;
     config.scoring.model = o.modelOverride;
@@ -63,6 +66,7 @@ export async function createRuntime(o: RuntimeOptions = {}): Promise<Runtime> {
     timeoutMs: parseDuration(config.decision.timeout),
     isExcluded: (t) => policy.isAutoSelectExcluded(t),
     store: new SqliteDecisionStore(db),
+    careful: () => getFlag(db, 'careful'),
   });
   engine.restore();
   ensureBlockerScripts(L.bin);

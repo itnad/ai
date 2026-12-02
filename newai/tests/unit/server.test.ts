@@ -13,6 +13,7 @@ import { RuleSizer } from '../../src/runner/sizer.ts';
 import { RuleTail } from '../../src/runner/tail.ts';
 import { startDaemon, type Daemon } from '../../src/server/daemon.ts';
 import { openDb } from '../../src/db/db.ts';
+import { setFlag } from '../../src/core/flags.ts';
 
 const GOOD = '끝났습니다.\n\n## 실행 방법\n`node a.js`\n\n## 실제로 확인한 것\n실행해 봄\n\n## 보류 항목\n없음';
 const ok = (): ReturnType<FakeStep> => ({ text: GOOD, toolUses: ['Bash'], totalCostUsd: 0.01 });
@@ -26,6 +27,7 @@ async function boot(steps: FakeStep[], o: { onRestart?: (d: Daemon) => void; bef
   o.before?.(home);
   const driver = new FakeDriver(steps);
   const d = await startDaemon({ home, port: 0, driver, scorer: new FakeScorer(), sizer: new RuleSizer(), tail: new RuleTail(), skipEnvDetect: true, log: () => {}, queueIntervalMs: 50, versionIntervalMs: 3_600_000, onRestart: o.onRestart });
+  setFlag(d.rt.db, 'clarify', false);
   const base = `http://127.0.0.1:${d.server.port}`;
   const req = async (method: string, p: string, body?: unknown, headers: Record<string, string> = {}) => {
     const r = await fetch(base + p, { method, headers: { Authorization: `Bearer ${d.token}`, ...(body ? { 'Content-Type': 'application/json' } : {}), ...headers }, body: body ? JSON.stringify(body) : undefined });
@@ -138,6 +140,7 @@ test('규칙: 추가, 전역 승격, 끄기, 삭제', async () => {
     createProject(s.d.rt.db, path.join(s.home, '_projects'), 'rp');
     const r = (await s.req('POST', '/api/rules', { scope: 'project', project: 'rp', text: '들여쓰기는 2칸' })).body;
     assert.equal(r.status, 'active');
+    assert.equal((await s.req('GET', '/api/rules?project=rp')).body.length, 1, '프로젝트 이름으로 조회');
     await s.req('PATCH', `/api/rules/${r.id}`, { scope: 'global' });
     assert.equal((await s.req('GET', '/api/rules')).body[0].scope, 'global');
     await s.req('PATCH', `/api/rules/${r.id}`, { status: 'disabled' });

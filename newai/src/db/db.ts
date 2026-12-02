@@ -11,8 +11,9 @@ function Sqlite(): typeof import('node:sqlite') {
   return (sqlite ??= require('node:sqlite') as typeof import('node:sqlite'));
 }
 
-export const SCHEMA_VERSION = 1;
+export const SCHEMA_VERSION = 2;
 const SCHEMA_FILE = fileURLToPath(new URL('./schema.sql', import.meta.url));
+const SCHEMA_V2 = fileURLToPath(new URL('./schema-v2.sql', import.meta.url));
 
 export function openDb(file: string): DatabaseSync {
   const db = new (Sqlite().DatabaseSync)(file);
@@ -25,17 +26,19 @@ export function migrate(db: DatabaseSync): number {
   const row = db.prepare('PRAGMA user_version').get() as { user_version: number };
   const current = row.user_version;
   if (current > SCHEMA_VERSION) throw new Error(`데이터베이스 버전(${current})이 코드(${SCHEMA_VERSION})보다 새롭습니다. newai를 업데이트하세요.`);
-  if (current < 1) {
+  const step = (version: number, file: string) => {
     db.exec('BEGIN');
     try {
-      db.exec(fs.readFileSync(SCHEMA_FILE, 'utf8'));
-      db.exec('PRAGMA user_version = 1');
+      db.exec(fs.readFileSync(file, 'utf8'));
+      db.exec(`PRAGMA user_version = ${version}`);
       db.exec('COMMIT');
     } catch (e) {
       db.exec('ROLLBACK');
       throw e;
     }
-  }
+  };
+  if (current < 1) step(1, SCHEMA_FILE);
+  if (current < 2) step(2, SCHEMA_V2);
   return SCHEMA_VERSION;
 }
 

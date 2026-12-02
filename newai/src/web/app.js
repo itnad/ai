@@ -4,7 +4,7 @@ const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '
 const STATUS = { queued: '대기', running: '실행 중', waiting_decision: '결정 대기', suspended: '이어가기 대기', done: '완료', needs_human: '사람 확인 필요', failed: '실패', cancelled: '취소' };
 const BY = { human: '사람', auto: '자동', preselect: '골라 둔 답', policy: '정책' };
 
-const state = { decisions: [], cur: 0, sel: 0, offset: 0, settings: null, jobs: [], detail: null, view: 'jobs' };
+const state = { decisions: [], cur: 0, sel: 0, offset: 0, settings: null, jobs: [], detail: null, view: 'chat', conv: null, project: null };
 
 async function api(method, path, body) {
   const res = await fetch(path, { method, headers: body ? { 'Content-Type': 'application/json' } : {}, body: body ? JSON.stringify(body) : undefined });
@@ -137,7 +137,119 @@ $('#timeout-select').addEventListener('change', async (e) => {
 });
 
 // ───── 화면들 ─────
+// ───── 대화(터미널 newai와 같은 대화) ─────
+function msgHtml(m) { return `<div class="msg ${m.role}" data-mid="${m.id ?? ''}">${esc(m.text)}</div>`; }
+function addMsg(m) {
+  const log = $('#chat-log');
+  if (!log) return;
+  const atBottom = log.scrollHeight - log.scrollTop - log.clientHeight < 40;
+  log.insertAdjacentHTML('beforeend', msgHtml(m));
+  if (atBottom) log.scrollTop = log.scrollHeight;
+}
+const note = (text) => addMsg({ role: 'note', text });
+const TIMEOUT_KO = { '20s': '20초', '1m': '1분', '5m': '5분', '10m': '10분', '20m': '20분' };
+const onOff = (v) => (/^(on|켜기|켬|1|true)$/i.test(v ?? '') ? true : /^(off|끄기|끔|0|false)$/i.test(v ?? '') ? false : null);
+
+async function useConversation(conv) {
+  state.conv = conv;
+  const info = await api('GET', `/api/conversations/${conv.id}`);
+  state.project = info.project;
+  await views.chat();
+}
+
+async function webCommand(name, args, rest) {
+  const proj = state.project?.name ?? '';
+  switch (name) {
+    case 'help': note('명령: /p 요청 · /new · /project [이름] · /rules [add 글|off ID|on ID|rm ID|promote ID] · /report [daily|작업ID] · /timeout [값] · /commit [on|off] · /clarify [on|off] · /careful [on|off] · /status · /stop [작업ID] · /open'); return;
+    case 'p': if (!rest) throw new Error('사용법: /p <요청>'); return sendChat(rest, 'pipeline');
+    case 'new': return useConversation(await api('POST', '/api/conversations', { project: proj }));
+    case 'project': {
+      const ps = await api('GET', '/api/projects');
+      if (!args[0]) { note(`프로젝트: ${ps.map((p) => (p.name === proj ? `*${p.name}` : p.name)).join(', ')}`); return; }
+      if (!ps.some((p) => p.name === args[0])) await api('POST', '/api/projects', { name: args[0] });
+      return useConversation(await api('GET', `/api/conversations/latest?project=${encodeURIComponent(args[0])}`) || await api('POST', '/api/conversations', { project: args[0] }));
+    }
+    case 'timeout': {
+      if (!args[0]) { note(`대기 시간: ${TIMEOUT_KO[state.settings?.timeout] ?? state.settings?.timeout}`); return; }
+      state.settings = await api('PUT', '/api/settings/timeout', { value: args[0] }); renderSettings();
+      note(`대기 시간을 ${TIMEOUT_KO[state.settings.timeout]}(으)로 바꿨습니다. 떠 있는 카드에도 바로 적용됩니다.`); return;
+    }
+    case 'clarify': case 'careful': {
+      const v = onOff(args[0]);
+      const f = v === null ? await api('GET', '/api/flags') : await api('PUT', '/api/flags', { [name]: v });
+      note(`${name === 'clarify' ? '시작 전 핵심 질문' : '신중 모드'}: ${f[name] ? '켬' : '끔'}`); return;
+    }
+    case 'commit': {
+      const v = onOff(args[0]);
+      if (v === null) { note(`이 프로젝트 커밋: ${state.project?.commitEnabled ? '허용' : '안 함'}`); return; }
+      state.project = await api('PATCH', `/api/projects/${encodeURIComponent(proj)}`, { commitEnabled: v });
+      note(v ? '이 프로젝트에서 로컬 커밋을 허용합니다. push는 하지 않습니다.' : '이 프로젝트에서 커밋하지 않습니다.'); return;
+    }
+    case 'rules': {
+      const [sub, id] = args;
+      if (sub === 'add') { await api('POST', '/api/rules', { scope: 'project', project: proj, text: rest.replace(/^add\s+/, '') }); note('규칙을 추가했습니다(이 프로젝트만).'); return; }
+      if (sub && id) { if (sub === 'rm') await api('DELETE', `/api/rules/${id}`); else await api('PATCH', `/api/rules/${id}`, sub === 'promote' ? { scope: 'global', status: 'active' } : { status: sub === 'off' ? 'disabled' : 'active' }); note(`규칙 ${id}: ${sub}`); return; }
+      const rules = await api('GET', `/api/rules?project=${encodeURIComponent(proj)}`);
+      note(rules.length ? rules.map((r) => `${r.id} [${r.scope === 'global' ? '전체' : '이 프로젝트'}] ${r.text}`).join('\n') : '규칙이 없습니다.'); return;
+    }
+    case 'report': {
+      if (args[0] === 'daily') { note((await api('GET', '/api/reports/daily')).markdown); return; }
+      let id = args[0];
+      if (!id) { const jobs = await api('GET', '/api/jobs?limit=50'); id = jobs.find((j) => j.conversation_id === state.conv?.id && ['done', 'needs_human', 'failed', 'cancelled'].includes(j.status))?.id; }
+      if (!id) throw new Error('이 대화에 끝난 작업이 아직 없습니다.');
+      note((await api('GET', `/api/reports/${id}`)).markdown); return;
+    }
+    case 'status': { const h = await api('GET', '/api/health'); note(`코드 버전 서버 ${h.serverVersion} / 디스크 ${h.codeVersion} · 실행 중 ${h.activeJobs.join(', ') || '없음'} · 열린 카드 ${h.openDecisions}개`); return; }
+    case 'stop': {
+      const jobs = await api('GET', '/api/jobs?limit=50');
+      const id = args[0] ?? jobs.find((j) => j.conversation_id === state.conv?.id && !['done', 'needs_human', 'failed', 'cancelled', 'queued'].includes(j.status))?.id;
+      if (!id) throw new Error('멈출 작업이 없습니다.');
+      await api('POST', `/api/jobs/${id}/stop`); note(`작업 ${id} 멈춤을 요청했습니다.`); return;
+    }
+    case 'open': note('지금 보고 있는 화면이 대시보드입니다.'); return;
+    case 'exit': note('웹 화면에서는 창을 닫으면 됩니다. 서버와 작업은 계속됩니다.'); return;
+    default: throw new Error(`모르는 명령입니다: /${name}`);
+  }
+}
+
+async function sendChat(text, kind = 'chat') {
+  const r = await api('POST', '/api/chat', { conversation: state.conv?.id, text, kind });
+  state.conv = r.conversation;
+}
+
 const views = {
+  async chat() {
+    if (!state.conv) {
+      state.conv = await api('GET', '/api/conversations/latest') || await api('POST', '/api/conversations', {});
+      state.project = (await api('GET', `/api/conversations/${state.conv.id}`)).project;
+    }
+    const msgs = await api('GET', `/api/conversations/${state.conv.id}/messages?limit=300`);
+    $('#view').innerHTML = `
+      <div class="chat-head"><strong>대화</strong><span class="muted">프로젝트 <b id="chat-project">${esc(state.project?.name ?? '')}</b> · ${esc(state.conv.id)}</span>
+        <button class="ghost" id="chat-new">새 대화</button><span class="muted">터미널의 newai와 같은 대화입니다.</span></div>
+      <div id="chat-log">${msgs.map(msgHtml).join('') || '<div class="msg note">새 대화입니다. 무엇을 만들까요?</div>'}</div>
+      <div class="chat-input"><textarea id="chat-input" placeholder="요청을 쓰고 Enter (줄바꿈은 Shift+Enter, 명령은 /help). 작업 중이면 다음 요청으로 예약됩니다."></textarea><button id="chat-send">보내기</button></div>`;
+    const log = $('#chat-log');
+    log.scrollTop = log.scrollHeight;
+    const input = $('#chat-input');
+    const submit = async () => {
+      const text = input.value.trim();
+      if (!text) return;
+      input.value = '';
+      try {
+        const m = /^\/(\S+)\s*([\s\S]*)$/.exec(text);
+        if (m && !text.startsWith('//')) { const rest = m[2].trim(); await webCommand(m[1].toLowerCase(), rest ? rest.split(/\s+/) : [], rest); }
+        else await sendChat(text);
+      } catch (e) { note(`오류: ${e.message}`); }
+    };
+    input.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); submit(); }
+      if (e.key === 'Escape') input.blur();
+    });
+    $('#chat-send').addEventListener('click', submit);
+    $('#chat-new').addEventListener('click', () => webCommand('new', [], ''));
+    if (!state.decisions.length) input.focus();
+  },
   async jobs() {
     const [jobs, projects] = await Promise.all([api('GET', '/api/jobs?limit=100'), api('GET', '/api/projects')]);
     state.jobs = jobs;
@@ -248,8 +360,8 @@ async function showJob(id) {
 }
 
 function route() {
-  const v = (location.hash.replace(/^#\//, '') || 'jobs').split('/')[0];
-  state.view = views[v] ? v : 'jobs';
+  const v = (location.hash.replace(/^#\//, '') || 'chat').split('/')[0];
+  state.view = views[v] ? v : 'chat';
   document.querySelectorAll('#nav a').forEach((a) => a.classList.toggle('active', a.dataset.view === state.view));
   views[state.view]().catch((e) => { $('#view').innerHTML = `<div class="panel">불러오지 못했습니다: ${esc(e.message)}</div>`; });
 }
@@ -265,7 +377,14 @@ function connect() {
     const msg = JSON.parse(m.data);
     if (msg.serverNow) state.offset = msg.serverNow - Date.now();
     if (msg.type === 'hello') { state.decisions = msg.data.decisions; state.settings = msg.data.settings; renderSettings(); renderDock(); }
-    else if (msg.type.startsWith('decision.') && msg.data?.id) upsertDecision(msg.data);
+    else if (msg.type.startsWith('decision.') && msg.data?.id) {
+      const isNew = msg.type === 'decision.created';
+      upsertDecision(msg.data);
+      // 새 카드가 뜨고 입력 칸이 비어 있으면 카드 키보드 조작이 바로 되도록 초점을 뺀다.
+      const inp = document.activeElement;
+      if (isNew && inp && inp.id === 'chat-input' && !inp.value) inp.blur();
+    }
+    else if (msg.type === 'message.created') { if (state.view === 'chat' && msg.data.conversationId === state.conv?.id) addMsg(msg.data); }
     else if (msg.type === 'settings.changed') { state.settings = msg.data; renderSettings(); api('GET', '/api/decisions').then((ds) => { state.decisions = ds; renderDock(); }); }
     else if (msg.type === 'job.updated') { if (state.view === 'jobs') views.jobs(); }
     else if (msg.type === 'server.restart_pending') { const b = $('#banner'); b.hidden = false; b.textContent = '코드가 바뀌었습니다. 실행 중인 작업이 끝나면 서버가 새 코드로 다시 시작합니다.'; }

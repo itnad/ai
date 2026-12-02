@@ -15,6 +15,8 @@ export interface PromptContext {
   scratch?: string;
   /** 웹 화면 확인 명령(절대 경로) */
   checkWeb?: string;
+  /** 이 프로젝트에서 커밋 허용 여부(기본 안 함) */
+  commitEnabled?: boolean;
 }
 
 export function systemAppend(role: RoleName, c: PromptContext): string {
@@ -25,6 +27,7 @@ export function systemAppend(role: RoleName, c: PromptContext): string {
     '- 사용자가 자리에 없어도 하네스가 합리적인 답을 골라 줍니다. 추천이 분명하면 묻지 말고 진행합니다.',
     '- git push, 배포, 공개, 전역 설정 변경은 하지 않습니다. 막히면 우회하지 말고 보고서의 보류 항목에 적습니다.',
   ];
+  lines.push(c.commitEnabled ? '- 이 프로젝트는 로컬 커밋을 허용합니다(push는 하지 않음).' : '- 이 프로젝트는 커밋하지 않습니다. git commit을 하지 말고, 커밋 여부를 묻지도 않습니다(사용자가 /commit on 으로 켤 수 있음).');
   if (role === 'implementer' || role === 'debugger') {
     lines.push(
       '- 끝낼 때 보고에 다음 세 부분을 반드시 넣습니다: "실행 방법"(사용자가 따라 할 명령), "실제로 확인한 것"(직접 실행한 명령과 결과), "보류 항목"(못 한 것과 이유, 없으면 "없음").',

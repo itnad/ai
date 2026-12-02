@@ -17,6 +17,8 @@ export interface EngineOptions {
   store?: DecisionStore;
   fallbackScorer?: Scorer;
   idGen?: () => string;
+  /** 신중 모드(/careful): 켜져 있으면 대기 카드를 사람 승인으로 올린다 */
+  careful?: () => boolean;
 }
 
 export interface EngineEvents {
@@ -84,6 +86,7 @@ export class DecisionEngine extends EventEmitter<EngineEvents> {
 
   /** 카드를 만들고 바로 돌려준다. 결과는 wait(id) 또는 'resolved' 이벤트로 받는다. */
   async create(req: DecisionRequest): Promise<Card> {
+    if (req.level === 'wait' && this.o.careful?.()) req = { ...req, level: 'human' };
     if (!req.fixed && req.options.length === 0) throw new EngineError('선택지가 없는 질문은 카드로 만들 수 없습니다.');
     const { candidates, scoredBy } = await this.buildCandidates(req);
     const now = this.clock.now();

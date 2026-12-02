@@ -5,6 +5,7 @@ import path from 'node:path';
 import { JobQueue } from '../queue/queue.ts';
 import { Scheduler } from '../queue/scheduler.ts';
 import { createRuntime, type Runtime, type RuntimeOptions } from '../runtime.ts';
+import { MessageLog } from './messages.ts';
 import { ensureToken } from './auth.ts';
 import { startServer, type NewaiServer } from './http.ts';
 import { spawnDetachedServer, VersionWatcher, writePortFile } from './lifecycle.ts';
@@ -28,12 +29,15 @@ export interface Daemon {
   server: NewaiServer;
   token: string;
   restartPending: () => boolean;
+  messages: MessageLog | null;
   close: () => Promise<void>;
 }
 
 export async function startDaemon(o: DaemonOptions = {}): Promise<Daemon> {
   const log = o.log ?? ((m: string) => process.stdout.write(`[${new Date().toISOString()}] ${m}\n`));
-  const rt = await createRuntime(o);
+  // 러너 진행을 대화 메시지로 남기기 위해 onEvent를 감싼다(서버가 뜬 뒤 연결).
+  let messages: MessageLog | null = null;
+  const rt = await createRuntime({ ...o, onEvent: (e) => { o.onEvent?.(e); messages?.runnerEvent(e); } });
   const token = ensureToken(rt.L.tokenFile);
   const watcher = new VersionWatcher(rt.paths.installDir);
   const queue = new JobQueue({ db: rt.db, runner: rt.runner, maxConcurrent: rt.config.runner.max_concurrent });
@@ -42,7 +46,7 @@ export async function startDaemon(o: DaemonOptions = {}): Promise<Daemon> {
   let closed = false;
 
   const daemon: Daemon = {
-    rt, queue, scheduler, watcher, token, server: undefined as unknown as NewaiServer,
+    rt, queue, scheduler, watcher, token, server: undefined as unknown as NewaiServer, messages: null,
     restartPending: () => pending,
     close: async () => {
       if (closed) return;
@@ -60,8 +64,15 @@ export async function startDaemon(o: DaemonOptions = {}): Promise<Daemon> {
   daemon.server = await startServer({
     rt, queue, scheduler, watcher, token,
     status: () => ({ restartPending: pending }),
+    messages: () => messages,
     onStopRequest: () => { log('중지 요청을 받았습니다.'); void daemon.close().then(() => process.exit(0)); },
   }, { port: o.port ?? rt.config.server.port, host: rt.config.server.host });
+
+  messages = new MessageLog(rt.db, (m) => daemon.server.broadcast('message.created', m));
+  daemon.messages = messages;
+  rt.engine.on('created', (c) => messages?.cardCreated(c));
+  rt.engine.on('resolved', (r) => messages?.cardResolved(r.card));
+  queue.on('finished', (r) => messages?.finished(r));
 
   await writePortFile(rt.L.portFile, { port: daemon.server.port, pid: process.pid, version: watcher.bootVersion, home: rt.paths.home, startedAt: new Date().toISOString() });
 

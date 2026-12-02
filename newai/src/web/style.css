@@ -55,4 +55,15 @@ pre.report { white-space: pre-wrap; word-break: break-word; background: var(--bg
 .cands li.pre .label::after { content: " (골라 둠)"; color: #ffd27a; }
 .dock-input input { width: 100%; background: #1b2130; color: var(--dock-text); border: 1px solid #36405a; margin-top: 6px; }
 .keys { margin-top: 6px; }
+.chat-head { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-bottom: 8px; }
+#chat-log { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 12px; min-height: 240px; max-height: calc(100vh - 430px); overflow: auto; }
+.msg { margin: 6px 0; white-space: pre-wrap; word-break: break-word; }
+.msg.user { font-weight: 600; color: var(--accent); }
+.msg.user::before { content: "› "; }
+.msg.assistant { background: var(--bg); border-radius: 8px; padding: 8px 10px; }
+.msg.system { color: var(--muted); font-size: 13px; font-family: ui-monospace, "Cascadia Mono", Consolas, monospace; }
+.msg.card { color: var(--warn); }
+.msg.note { color: var(--muted); border-left: 3px solid var(--line); padding-left: 8px; }
+.chat-input { display: flex; gap: 8px; margin-top: 10px; }
+.chat-input textarea { min-height: 42px; height: 42px; resize: vertical; }
 @media (max-width: 640px) { .right { margin-left: 0; } body { padding-bottom: 320px; } }

@@ -28,6 +28,7 @@ test('판정·지적 읽기', () => {
   assert.equal(parseVerdicts('기준: a\n판정: 통과\n기준: b\n**판정: 실패**\n종합 판정: 통과').overall, 'fail', '하나라도 실패면 실패');
   assert.equal(parseVerdicts('- 판정: 통과').criteria.length, 1);
   assert.equal(parseVerdicts('잘 됩니다').overall, 'none');
+  assert.deepEqual(parseVerdicts('기준 1: 할 일 추가\n판정: 통과\n### 기준 2. 완료 표시\n판정: 실패').criteria, [{ name: '할 일 추가', pass: true }, { name: '완료 표시', pass: false }]);
   assert.equal(parseFindings('지적 없음').length, 0);
   assert.equal(parseFindings('심각도: 중간\n분류: 품질\n위치: a.ts:3\n내용: x')[0].severity, '중간');
 });
@@ -53,4 +54,14 @@ test('중단 분류와 재설정 시각', () => {
   const cfg = ConfigSchema.parse({});
   const p = planResume('network', { config: cfg, now, attempts: 3, usageToday: 0, networkWaitedMs: 0, spentToday: 0 });
   assert.ok(p.action === 'resume' && p.waitMs === 240_000);
+});
+
+test('진행 표시용 도구 요약', async () => {
+  const { toolSummary } = await import('../../src/runner/runner.ts');
+  assert.equal(toolSummary('Bash', { command: 'npm   test\n --silent' }), 'Bash npm test --silent');
+  assert.equal(toolSummary('Write', { file_path: '/a/b/index.html', content: 'x' }), 'Write index.html');
+  assert.equal(toolSummary('Edit', { file_path: 'C:\\proj\\app.js' }), 'Edit app.js');
+  assert.equal(toolSummary('WebFetch', { url: 'http://localhost:3000' }), 'WebFetch http://localhost:3000');
+  assert.equal(toolSummary('Bash', undefined), 'Bash');
+  assert.equal(toolSummary('TodoWrite', { todos: [] }), 'TodoWrite');
 });

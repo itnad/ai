@@ -16,6 +16,16 @@ function inWritable(p: string, call: ToolCall): boolean {
   return (call.writable ?? []).some((d) => isInside(p, d, { cwd: call.workdir, realpath: false }));
 }
 
+/** 프로젝트 커밋 설정이 꺼져 있으면 git commit을 막는다(F8.2: 커밋 기본 안 함). */
+export function commitGuard(call: ToolCall): Verdict | null {
+  if (call.toolName !== 'Bash' && call.toolName !== 'PowerShell') return null;
+  const cmd = typeof call.input.command === 'string' ? call.input.command : '';
+  if (/\bgit\s+((-C|-c)\s+\S+\s+|-\S+\s+)*(commit|merge|cherry-pick|revert|am)\b/.test(cmd)) {
+    return deny('이 프로젝트는 커밋하지 않도록 설정되어 있습니다(/commit on 으로 허용). 커밋하지 말고 그대로 두세요');
+  }
+  return null;
+}
+
 export function readOnlyGuard(call: ToolCall): Verdict | null {
   if (call.toolName in WRITE_TOOLS) {
     const p = call.input[WRITE_TOOLS[call.toolName]];

@@ -15,10 +15,14 @@ import type { DecisionEngine } from '../decision/engine.ts';
 import type { Card } from '../decision/types.ts';
 import { activeRules, addHistory, cancelledUnanswered, recentHistory } from '../learn/history.ts';
 import { getJob, logEvent, setJobStatus, type JobStatus } from '../queue/jobs.ts';
+import { getConversation, touchConversation } from '../queue/conversations.ts';
+import { getFlag } from '../core/flags.ts';
 import { getProject, type Project } from '../queue/projects.ts';
 import { makePreToolUseHook } from '../safety/hooks.ts';
 import type { Policy } from '../safety/policy.ts';
-import { readOnlyGuard } from '../safety/role-guard.ts';
+import { commitGuard, readOnlyGuard } from '../safety/role-guard.ts';
+import type { Verdict } from '../safety/policy.ts';
+import type { ToolCall } from '../safety/tool-classify.ts';
 import { collectChanges, headCommit } from './changes.ts';
 import { completionCheck, detectTailQuestion, extractPending, parseFindings, parseVerdicts, sensitiveReasons, type Finding, type Verdicts } from './checks.ts';
 import { costByRole, recordCost, spentSince } from './cost.ts';
@@ -87,6 +91,7 @@ interface RunCtx {
   impl: Phase;
   baseHead: string | null;
   reportDir: string;
+  conversationId: string | null;
 }
 
 const phase = (role: RoleName, sessionId: string | null = null): Phase => ({ role, sessionId, toolUses: [], deferred: [] });
@@ -132,9 +137,10 @@ export class Runner {
     const ctx: RunCtx = {
       jobId, request: job.request, project, workdir, language, report, reportDir, baseHead: headCommit(workdir),
       impl: phase('implementer', opts.recovering ? job.sessionId : null),
+      conversationId: job.conversationId,
       pctx: {
         language, rules: activeRules(db, project.id), cancelled: cancelledUnanswered(db, project.id),
-        history: recentHistory(db, project.id, config.projects.history_items), env: this.d.envSummary ?? '', scratch, checkWeb: this.d.checkWebCmd,
+        history: recentHistory(db, project.id, config.projects.history_items), env: this.d.envSummary ?? '', scratch, checkWeb: this.d.checkWebCmd, commitEnabled: project.commitEnabled,
       },
     };
     setJobStatus(db, jobId, 'running');
@@ -150,6 +156,15 @@ export class Runner {
       this.emit({ jobId, type: 'size', text: `작업 크기: ${sized.size} (${sized.reason})` });
 
       let first = job.request;
+      // 같은 대화의 다음 요청: 앞 구현 세션을 이어서(앞 대화 맥락 유지)
+      const conv = job.conversationId ? getConversation(db, job.conversationId) : null;
+      if (!opts.recovering && job.kind === 'chat' && conv?.lastSessionId) {
+        ctx.impl.sessionId = conv.lastSessionId;
+        logEvent(db, jobId, 'continue', { sessionId: conv.lastSessionId });
+        this.emit({ jobId, type: 'phase', role: 'implementer', text: '앞 대화를 이어서 진행' });
+      } else if (!opts.recovering && job.kind === 'chat' && getFlag(db, 'clarify') && countProjectFiles(workdir) === 0) {
+        first = await this.clarify(ctx, job.request);
+      }
       if (opts.recovering) {
         first = ctx.impl.sessionId ? P.resumePrompt('restart') : job.request;
         await this.interruption(ctx, 'restart', { outcome: 'error', errors: ['서버 재시작'], text: '', totalCostUsd: 0, toolUses: [], sessionId: ctx.impl.sessionId });
@@ -177,12 +192,39 @@ export class Runner {
     return report;
   }
 
+  /** 시작 전 핵심 질문(F4.1): 새 프로젝트면 결과물을 어떻게 쓸지 묻는다. 사람이 쓰는 프로그램이면 웹 화면이 1순위. */
+  private async clarify(ctx: RunCtx, request: string): Promise<string> {
+    const { engine, db } = this.d;
+    setJobStatus(db, ctx.jobId, 'waiting_decision');
+    this.emit({ jobId: ctx.jobId, type: 'check', text: '시작 전 핵심 질문: 결과물을 어떻게 쓰실 건가요?' });
+    const res = await engine.request({
+      jobId: ctx.jobId, source: 'clarify', header: '시작 전 질문', question: '결과물을 어떻게 쓰실 건가요?',
+      options: [
+        { label: '웹 화면', description: '사람이 브라우저에서 직접 쓰는 화면으로 만든다' },
+        { label: '명령줄 도구', description: '터미널에서 명령으로 실행하는 프로그램으로 만든다' },
+        { label: '라이브러리·API', description: '다른 프로그램이 불러 쓰는 코드나 서버 API로 만든다' },
+        { label: '데스크톱 앱', description: '설치해서 쓰는 창 프로그램으로 만든다' },
+      ],
+      level: 'wait',
+      context: {
+        request, language: ctx.language, project: ctx.project.name, env: ctx.pctx.env,
+        rules: [...ctx.pctx.rules, '사람이 직접 쓰는 프로그램이면 웹 화면을 1순위로 추천한다', '설치된 언어와 브라우저로 바로 실행할 수 있는 방식을 높게 본다'],
+      },
+    });
+    const ans = answerText(res.answer);
+    logEvent(db, ctx.jobId, 'clarify', { answer: ans, by: res.resolvedBy });
+    return `[결과물 사용 방식: ${ans}]\n${request}`;
+  }
+
   /** 세션 한 번 실행 + 중단 시 원인별 대기 후 같은 세션으로 이어가기 */
   private async turn(ctx: RunCtx, ph: Phase, prompt: string): Promise<TurnResult> {
     const { db, config, roles, policy, engine } = this.d;
     const def = roles.roles[ph.role];
     const model = def.model ?? config.runner.model;
-    const extraCheck = def.read_only ? readOnlyGuard : undefined;
+    // 역할 제한(읽기 전용)과 프로젝트 커밋 설정(기본 안 함)을 정책보다 먼저 적용한다.
+    const commitOff = !ctx.project.commitEnabled;
+    const extraCheck = (call: ToolCall): Verdict | null =>
+      (def.read_only ? readOnlyGuard(call) : null) ?? (commitOff ? commitGuard(call) : null);
     const writable = ctx.pctx.scratch ? [ctx.pctx.scratch] : [];
     let p = prompt;
     for (;;) {
@@ -208,7 +250,7 @@ export class Runner {
           hooks: { PreToolUse: [{ hooks: [makePreToolUseHook({ policy, workdir: ctx.workdir, extraCheck, writable, log: (e) => logEvent(db, ctx.jobId, 'hook', { role: ph.role, ...e }) })] }] },
           env: this.d.agentEnv, signal: ac.signal,
           onEvent: (e) => {
-            if (e.type === 'tool_use') { logEvent(db, ctx.jobId, 'tool', { role: e.role, name: e.name }); this.emit({ jobId: ctx.jobId, type: 'tool', role: e.role, text: `${e.name} ${JSON.stringify(e.input ?? '').slice(0, 160)}` }); }
+            if (e.type === 'tool_use') { logEvent(db, ctx.jobId, 'tool', { role: e.role, name: e.name }); this.emit({ jobId: ctx.jobId, type: 'tool', role: e.role, text: toolSummary(e.name ?? '', e.input) }); }
             if (e.type === 'text' && e.text) this.emit({ jobId: ctx.jobId, type: 'text', role: e.role, text: e.text.slice(0, 400) });
           },
         });
@@ -406,6 +448,7 @@ export class Runner {
     if (rep.status === 'done' || rep.status === 'needs_human') {
       addHistory(db, ctx.project.id, ctx.jobId, `${ctx.request.slice(0, 80)} → ${rep.status === 'done' ? '완료' : '사람 확인 필요'}`, rep.pendingItems);
     }
+    if (ctx.conversationId) touchConversation(db, ctx.conversationId, { lastSessionId: ctx.impl.sessionId, title: ctx.request.slice(0, 60) });
     fs.writeFileSync(rep.reportPath, renderReport(ctx, rep));
     setJobStatus(db, ctx.jobId, rep.status);
     logEvent(db, ctx.jobId, 'done', { status: rep.status, humanItems: rep.humanItems });
@@ -414,6 +457,20 @@ export class Runner {
 }
 
 const STATUS_KO: Record<string, string> = { done: '완료', needs_human: '사람 확인 필요', failed: '실패', cancelled: '취소' };
+
+/** 진행 표시용 도구 호출 요약: 명령은 명령, 파일 도구는 파일 이름, 웹은 주소 */
+export function toolSummary(name: string, input: unknown): string {
+  const i = (input ?? {}) as Record<string, unknown>;
+  const s = (v: unknown) => (typeof v === 'string' ? v : '');
+  const one = (t: string) => t.replace(/\s+/g, ' ').trim().slice(0, 160);
+  if (name === 'Bash' || name === 'PowerShell') return `${name} ${one(s(i.command))}`.trim();
+  const file = s(i.file_path) || s(i.notebook_path) || s(i.path);
+  if (file) return `${name} ${file.split(/[\\/]/).pop()}`;
+  if (s(i.url)) return `${name} ${one(s(i.url))}`;
+  if (s(i.pattern)) return `${name} ${one(s(i.pattern))}`;
+  if (s(i.query)) return `${name} ${one(s(i.query))}`;
+  return name;
+}
 
 export function renderReport(ctx: { request: string; project: Project }, r: JobReport): string {
   const lines = [

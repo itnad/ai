@@ -8,14 +8,18 @@
     "node": ">=22.18"
   },
   "bin": {
-    "harness": "bin/harness.js"
+    "harness": "bin/harness.js",
+    "newai": "bin/newai.js"
   },
   "scripts": {
     "test": "node --disable-warning=ExperimentalWarning --test \"tests/unit/**/*.test.ts\"",
     "typecheck": "tsc -p .",
     "e2e:decision": "node tests/e2e/decision.e2e.ts claude-haiku-5-5 default && node tests/e2e/decision.e2e.ts claude-haiku-5-5 script",
     "e2e:runner": "node tests/e2e/runner.e2e.ts claude-haiku-5-5",
-    "e2e:dashboard": "node tests/e2e/dashboard.e2e.ts"
+    "e2e:dashboard": "node tests/e2e/dashboard.e2e.ts",
+    "e2e:tui": "node tests/e2e/tui.e2e.ts",
+    "e2e:webchat": "node tests/e2e/webchat.e2e.ts",
+    "e2e:first": "node tests/e2e/first-request.e2e.ts claude-haiku-5-5"
   },
   "dependencies": {
     "@anthropic-ai/claude-agent-sdk": "^0.3.332",
@@ -28,6 +32,8 @@
   "devDependencies": {
     "@types/node": "^26.6.11",
     "@types/ws": "^8.18.2",
+    "@xterm/headless": "^6.0.0",
+    "node-pty": "^1.1.0",
     "typescript": "^7.0.2"
   }
 }

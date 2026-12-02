@@ -18,6 +18,8 @@ import { loadRoles } from '../../src/runner/roles.ts';
 import { Runner, type JobReport } from '../../src/runner/runner.ts';
 import type { Size } from '../../src/runner/sizer.ts';
 import { RuleTail } from '../../src/runner/tail.ts';
+import { setFlag } from '../../src/core/flags.ts';
+import { createConversation, getConversation } from '../../src/queue/conversations.ts';
 
 const GOOD = '작업을 마쳤습니다.\n\n## 실행 방법\n`node app.js`\n\n## 실제로 확인한 것\n`node app.js` 를 실행해 정상 출력을 확인했습니다.\n\n## 보류 항목\n없음';
 const PASS = '기준: 실행된다\n판정: 통과\n근거: node app.js 정상\n종합 판정: 통과';
@@ -26,18 +28,20 @@ const ok = (text = GOOD, cost = 0.01): FakeStep => () => ({ text, toolUses: ['Ba
 
 interface Setup { runner: Runner; driver: FakeDriver; clock: FakeClock; jobId: string; db: ReturnType<typeof openDb>; config: Config; home: string; workdir: string; engine: DecisionEngine }
 
-function setup(o: { steps: FakeStep[]; routing?: 'auto' | 'single' | 'full'; size?: Size; request?: string; cfg?: (c: Config) => void; scorer?: FakeScorer }): Setup {
+function setup(o: { steps: FakeStep[]; routing?: 'auto' | 'single' | 'full'; size?: Size; request?: string; cfg?: (c: Config) => void; scorer?: FakeScorer; clarify?: boolean; careful?: boolean }): Setup {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'newai-run-'));
   const paths = { installDir: findInstallDir(), home };
   ensureHome(paths);
   const L = layout(home);
   const db = openDb(L.db);
+  setFlag(db, 'clarify', o.clarify ?? false);
+  setFlag(db, 'careful', o.careful ?? false);
   const config = ConfigSchema.parse({ decision: { timeout: '20s' }, roles: { routing: o.routing ?? 'single' } });
   o.cfg?.(config);
   const roles = loadRoles(L.roles);
   const policy = Policy.load(L.policy, paths);
   const clock = new FakeClock();
-  const engine = new DecisionEngine({ scorer: o.scorer ?? new FakeScorer(), weights: config.scoring.weights, timeoutMs: 20_000, isExcluded: (t) => policy.isAutoSelectExcluded(t), clock, store: new SqliteDecisionStore(db) });
+  const engine = new DecisionEngine({ scorer: o.scorer ?? new FakeScorer(), weights: config.scoring.weights, timeoutMs: 20_000, isExcluded: (t) => policy.isAutoSelectExcluded(t), clock, store: new SqliteDecisionStore(db), careful: () => o.careful ?? false });
   const project = createProject(db, L.projects, 'p1');
   const driver = new FakeDriver(o.steps);
   const runner = new Runner({
@@ -306,4 +310,66 @@ test('새 대화에 이전 작업 기록과 프로젝트 규칙을 넣는다', a
   assert.match(sys, /이 프로젝트의 이전 작업/);
   assert.match(sys, /인사 프로그램 만들어 줘/);
   assert.match(sys, /파일 이름은 영어 소문자로/);
+});
+
+test('시작 전 질문: 빈 새 프로젝트면 "결과물을 어떻게 쓰실 건가요?"를 묻고, 사람이 쓰는 프로그램이면 웹 화면 1순위', async () => {
+  const s = setup({ clarify: true, steps: [ok(GOOD)], scorer: new FakeScorer({ '웹 화면': 9, '명령줄 도구': 5, '라이브러리·API': 3, '데스크톱 앱': 2 }) });
+  const r = await drive(s);
+  assert.equal(r.status, 'done');
+  const card = s.db.prepare("SELECT source, candidates, resolved_by FROM decisions WHERE job_id = ? AND source = 'clarify'").get(s.jobId) as { candidates: string; resolved_by: string };
+  assert.equal(JSON.parse(card.candidates)[0].label, '웹 화면');
+  assert.equal(card.resolved_by, 'auto');
+  assert.match(s.driver.requests[0].prompt, /^\[결과물 사용 방식: 웹 화면\]/);
+});
+
+test('시작 전 질문: 파일이 있는 프로젝트나 /clarify off면 묻지 않는다', async () => {
+  const s = setup({ clarify: false, steps: [ok(GOOD)] });
+  await drive(s);
+  assert.equal((s.db.prepare("SELECT count(*) AS n FROM decisions WHERE source = 'clarify'").get() as { n: number }).n, 0);
+  const s2 = setup({ clarify: true, steps: [ok(GOOD)] });
+  fs.writeFileSync(path.join(s2.workdir, 'index.html'), '<h1>있음</h1>');
+  await drive(s2);
+  assert.equal((s2.db.prepare("SELECT count(*) AS n FROM decisions WHERE source = 'clarify'").get() as { n: number }).n, 0);
+});
+
+test('신중 모드: 대기 카드가 사람 승인 카드가 되어 자동으로 넘어가지 않는다', async () => {
+  const s = setup({ careful: true, steps: [ok(`${GOOD}\n\n테스트도 추가할까요?`), ok(GOOD)] });
+  let done = false;
+  s.runner.run(s.jobId).then(() => { done = true; });
+  for (let i = 0; i < 200; i++) await s.clock.advance(60_000);
+  assert.equal(done, false, '사람이 고를 때까지 기다림');
+  const open = s.engine.open();
+  assert.equal(open[0].level, 'human');
+  s.engine.answer(open[0].id, { index: 0 });
+  for (let i = 0; i < 50 && !done; i++) await s.clock.advance(1000);
+  assert.equal(done, true);
+});
+
+test('같은 대화의 다음 요청은 앞 구현 세션을 이어서 쓴다', async () => {
+  const s = setup({ steps: [ok(GOOD), ok(GOOD)] });
+  const projectId = (s.db.prepare('SELECT project_id FROM jobs WHERE id = ?').get(s.jobId) as { project_id: string }).project_id;
+  const conv = createConversation(s.db, projectId);
+  s.db.prepare('UPDATE jobs SET conversation_id = ? WHERE id = ?').run(conv.id, s.jobId);
+  await drive(s);
+  assert.equal(getConversation(s.db, conv.id)?.lastSessionId, 's1');
+  const job2 = createJob(s.db, { projectId, request: '버튼 색을 파랗게', conversationId: conv.id });
+  await drive({ ...s, jobId: job2.id });
+  assert.equal(s.driver.requests[1].resume, 's1', '앞 세션을 이어 씀');
+  assert.equal(s.driver.requests[1].prompt, '버튼 색을 파랗게');
+});
+
+test('커밋 설정이 꺼진 프로젝트(기본)에서는 git commit이 거부되고, 켜면 허용된다', async () => {
+  const commitStep: FakeStep = async (req) => {
+    const r = await req.canUseTool('Bash', { command: 'git add . && git commit -m "x"' }, { signal: new AbortController().signal } as never);
+    return { text: `${GOOD}\n커밋: ${r.behavior}`, toolUses: ['Bash'] };
+  };
+  const s = setup({ steps: [commitStep] });
+  const r = await drive(s);
+  assert.match(r.implementerReport, /커밋: deny/);
+  assert.match(s.driver.requests[0].systemAppend, /커밋하지 않습니다/);
+  const s2 = setup({ steps: [commitStep] });
+  s2.db.prepare('UPDATE projects SET commit_enabled = 1').run();
+  const r2 = await drive(s2);
+  assert.match(r2.implementerReport, /커밋: allow/);
+  assert.match(s2.driver.requests[0].systemAppend, /로컬 커밋을 허용합니다/);
 });

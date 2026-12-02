@@ -3,7 +3,7 @@
 Claude Code를 감싸는 개발 자동화 하네스. 사람이 없어도 멈추지 않고, 합리적으로 판단해서 계속 진행한다.
 push·배포 같은 되돌리기 어려운 일은 사람이 한다.
 
-**현재 상태: 구현 ④ 서버·대시보드 완료.** 동작하는 명령: `harness doctor`, `harness init`, `harness policy check`, `harness config get/set`.
+**현재 상태: 구현 ⑤ newai 대화 화면 완료.** 완료 기준 1(첫 요청 하나로 웹 화면·브라우저 확인·한국어 보고)을 실제 Claude로 확인했다. 동작하는 명령: `harness doctor`, `harness init`, `harness policy check`, `harness config get/set`.
 
 ```bash
 npm install
@@ -14,6 +14,9 @@ npm run e2e:runner     # 실제 Claude 호출(Haiku, 중단 후 이어가기 포
 npm run e2e:dashboard  # 대시보드 키보드·마우스, check-web, 자동 재시작(Claude 호출 없음)
 node bin/harness.js run "요청" --project 이름
 node bin/harness.js start && node bin/harness.js open
+node bin/newai.js       # 대화 화면
+npm run e2e:tui && npm run e2e:webchat   # 가짜 TTY·실제 브라우저(Claude 호출 없음)
+npm run e2e:first      # 완료 기준 1, 실제 Claude(Haiku)
 ```
 
 | 문서 | 내용 |
