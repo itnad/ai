@@ -1,5 +1,5 @@
 // 사용법: DATABASE_URL=... npm run db:init
-// db/schema.sql 과 db/holidays.sql 을 순서대로 실행합니다. 여러 번 실행해도 안전합니다.
+// db/schema.sql 을 실행합니다. 여러 번 실행해도 안전합니다.
 import { readFile } from 'node:fs/promises';
 import pg from 'pg';
 
@@ -15,7 +15,7 @@ const client = new pg.Client({
 });
 
 await client.connect();
-for (const file of ['schema.sql', 'holidays.sql']) {
+for (const file of ['schema.sql']) {
   const sql = await readFile(new URL(`../db/${file}`, import.meta.url), 'utf8');
   await client.query(sql);
   console.log(`✔ ${file}`);

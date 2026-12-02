@@ -3,7 +3,8 @@
 import { redirect } from 'next/navigation';
 import { requireEmployee } from '@/lib/auth';
 import { addLeave, deleteLeave, confirmMonth } from '@/lib/data';
-import { currentYm, formatYmKo, isValidYm } from '@/lib/dates';
+import { currentYm, formatYmKo, formatDatesShort, isValidYm } from '@/lib/dates';
+import { typeLabel } from '@/lib/leave';
 import { withFlash, fmtDays } from '@/lib/url';
 
 export async function addLeaveAction(formData) {
@@ -11,13 +12,13 @@ export async function addLeaveAction(formData) {
   const result = await addLeave({
     employeeId: emp.id,
     type: formData.get('type'),
-    start: formData.get('start'),
-    end: formData.get('end'),
+    dates: formData.getAll('dates'),
     memo: formData.get('memo'),
   });
   const backYm = isValidYm(formData.get('ym')) ? formData.get('ym') : currentYm();
   if (result.error) redirect(withFlash(`/me?ym=${backYm}`, { err: result.error }));
-  redirect(withFlash(`/me?ym=${result.ym}`, { msg: `${fmtDays(result.days)}일 휴가를 등록했어요.` }));
+  const label = `${formatDatesShort(formData.getAll('dates'))} ${typeLabel(formData.get('type'))}`;
+  redirect(withFlash(`/me?ym=${result.ym}`, { msg: `${label} ${fmtDays(result.days)}일을 등록했어요.` }));
 }
 
 export async function deleteLeaveAction(formData) {

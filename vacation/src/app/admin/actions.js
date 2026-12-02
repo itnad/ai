@@ -4,7 +4,8 @@ import { redirect } from 'next/navigation';
 import { loginAdmin, logoutAdmin, requireAdmin, normalizePhone } from '@/lib/auth';
 import { addLeave, deleteLeave, unconfirmMonth } from '@/lib/data';
 import { query, transaction } from '@/lib/db';
-import { currentYm, isValidYm, isValidDate, formatYmKo } from '@/lib/dates';
+import { currentYm, isValidYm, formatYmKo, formatDatesShort } from '@/lib/dates';
+import { typeLabel } from '@/lib/leave';
 import { withFlash, fmtDays } from '@/lib/url';
 
 function back(formData, fallback) {
@@ -43,13 +44,13 @@ export async function adminAddLeaveAction(formData) {
   const result = await addLeave({
     employeeId: Number(formData.get('employeeId')),
     type: formData.get('type'),
-    start: formData.get('start'),
-    end: formData.get('end'),
+    dates: formData.getAll('dates'),
     memo: formData.get('memo'),
     asAdmin: true,
   });
   if (result.error) redirect(withFlash(`/admin/records?ym=${ym}`, { err: result.error }));
-  redirect(withFlash(`/admin/records?ym=${result.ym}`, { msg: `${fmtDays(result.days)}일 휴가를 등록했어요.` }));
+  const label = `${formatDatesShort(formData.getAll('dates'))} ${typeLabel(formData.get('type'))}`;
+  redirect(withFlash(`/admin/records?ym=${result.ym}`, { msg: `${label} ${fmtDays(result.days)}일을 등록했어요.` }));
 }
 
 export async function adminDeleteLeaveAction(formData) {
@@ -123,22 +124,4 @@ export async function bulkImportAction(formData) {
     }
   });
   redirect(withFlash(EMP_PAGE, { msg: `새로 등록 ${added}명, 기존 정보 갱신 ${updated}명.` }));
-}
-
-// ── 공휴일 ───────────────────────────────────────────
-export async function addHolidayAction(formData) {
-  await requireAdmin();
-  const date = formData.get('date');
-  const name = String(formData.get('name') ?? '').trim();
-  const to = `/admin/holidays?year=${String(date).slice(0, 4)}`;
-  if (!isValidDate(date) || !name) redirect(withFlash('/admin/holidays', { err: '날짜와 이름을 입력해 주세요.' }));
-  await query('insert into holidays (date, name) values ($1, $2) on conflict (date) do update set name = excluded.name', [date, name]);
-  redirect(withFlash(to, { msg: `${date} ${name}을(를) 저장했어요. 이미 등록된 휴가 일수는 자동으로 바뀌지 않습니다.` }));
-}
-
-export async function deleteHolidayAction(formData) {
-  await requireAdmin();
-  const date = formData.get('date');
-  if (isValidDate(date)) await query('delete from holidays where date = $1', [date]);
-  redirect(withFlash(`/admin/holidays?year=${String(date).slice(0, 4)}`, { msg: '공휴일을 삭제했어요.' }));
 }

@@ -79,6 +79,18 @@ export function formatRangeKo(start, end) {
   return start === end ? formatDateKo(start) : `${formatDateKo(start)} ~ ${formatDateKo(end)}`;
 }
 
+// 같은 달 날짜 묶음을 11/23·24·27 처럼, 달이 다르면 11/30·12/1 처럼 짧게 표시
+export function formatDatesShort(dates) {
+  const out = [];
+  let prevMonth = null;
+  for (const d of [...dates].sort()) {
+    const [, m, day] = d.split('-').map(Number);
+    out.push(m === prevMonth ? String(day) : `${m}/${day}`);
+    prevMonth = m;
+  }
+  return out.join('·');
+}
+
 // 11/23~24, 11/30~12/2, 11/27 처럼 짧게 표시
 export function formatRangeShort(start, end) {
   const [, sm, sd] = start.split('-').map(Number);

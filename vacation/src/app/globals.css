@@ -179,6 +179,27 @@ tr.inactive td { color: var(--muted); }
 .emp-row input { min-height: 34px; padding: 6px 8px; }
 .emp-row .chk { display: flex; align-items: center; gap: 4px; font-size: 13px; color: var(--muted); margin: 0; white-space: nowrap; }
 
+/* 휴가 등록 달력 */
+.leave-form { display: grid; gap: 12px; }
+.leave-form > * { min-width: 0; }
+.cal { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); gap: 4px; }
+.cal .wd { text-align: center; font-size: 12px; color: var(--muted); padding: 2px 0; }
+.cal .wd.sun { color: var(--danger); }
+.cal button.day {
+  display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 0;
+  min-width: 0; min-height: 48px; padding: 4px 0; border-radius: 8px;
+  background: var(--surface); color: var(--text); border: 1px solid var(--border);
+  font-size: 15px; font-weight: 600; font-variant-numeric: tabular-nums; white-space: nowrap;
+}
+.cal button.day .mk { font-size: 10px; line-height: 1.2; min-height: 12px; color: var(--primary); }
+.cal button.day.taken { background: var(--primary-soft); border-color: transparent; }
+.cal button.day.today { border-color: var(--primary); }
+.cal button.day.weekend { background: var(--surface-2); border-color: transparent; color: var(--muted); }
+.cal button.day.sel { background: var(--primary); border-color: var(--primary); color: var(--primary-text); }
+.cal button.day.sel .mk { color: var(--primary-text); }
+.cal button.day:disabled { cursor: not-allowed; opacity: .6; filter: none; }
+.cal button.day.taken:disabled { opacity: 1; color: var(--muted); }
+
 .admin-head { display: grid; grid-template-columns: auto 1fr auto; align-items: center; gap: 16px; }
 
 .toolbar { display: flex; flex-wrap: wrap; gap: 8px 12px; align-items: center; justify-content: space-between; }

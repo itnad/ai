@@ -31,7 +31,7 @@
 
 ### 1. Supabase
 1. https://supabase.com 에서 새 프로젝트를 만듭니다. 지역은 **Northeast Asia (Seoul)** 를 고릅니다. DB 비밀번호는 따로 적어 둡니다.
-2. 왼쪽 **SQL Editor** 에서 `db/schema.sql` 내용을 붙여넣고 실행합니다. 이어서 `db/holidays.sql` 도 실행합니다.
+2. 왼쪽 **SQL Editor** 에서 `db/schema.sql` 내용을 붙여넣고 실행합니다.
 3. 상단 **Connect** 를 눌러 **Session pooler** 주소를 복사합니다. 포트가 `5432` 이고 호스트가 `...pooler.supabase.com` 인 주소입니다. `[YOUR-PASSWORD]` 는 DB 비밀번호로 바꿉니다.
    - Direct connection 주소(`db.프로젝트ID.supabase.co`)는 IPv6 전용이라 Hyperdrive 에서 쓰지 않습니다.
 

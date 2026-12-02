@@ -29,8 +29,8 @@ export async function GET(request) {
   if (kind === 'records') {
     const rows = await getRecords(monthRange(ym));
     return csv(`휴가상세_${ym}.csv`,
-      ['이름', '부서', '종류', '시작일', '종료일', '일수', '메모', '등록자', '등록일시'],
-      rows.map((r) => [r.name, r.department, typeLabel(r.type), r.start_date, r.end_date, r.days, r.memo,
+      ['이름', '부서', '날짜', '종류', '일수', '메모', '등록자', '등록일시'],
+      rows.map((r) => [r.name, r.department, r.start_date === r.end_date ? r.start_date : `${r.start_date}~${r.end_date}`, typeLabel(r.type), r.days, r.memo,
         r.created_by === 'admin' ? '관리자' : '본인', formatDateTimeKo(r.created_at)]));
   }
 

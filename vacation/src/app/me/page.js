@@ -1,5 +1,5 @@
 import { requireEmployee } from '@/lib/auth';
-import { getSummaries, getRecords } from '@/lib/data';
+import { getSummaries, getRecords, marksOf } from '@/lib/data';
 import { currentYm, todayKST, isValidYm, monthRange, formatYmKo, formatRangeKo, formatDateTimeKo } from '@/lib/dates';
 import { typeLabel, LEAVE_TYPES } from '@/lib/leave';
 import { fmtDays } from '@/lib/url';
@@ -23,7 +23,6 @@ export default async function MyPage({ searchParams }) {
 
   const confirmed = Boolean(summary?.confirmed_at);
   const isFuture = ym > nowYm;
-  const defaultDate = ym === nowYm ? todayKST() : `${ym}-01`;
 
   return (
     <>
@@ -103,7 +102,7 @@ export default async function MyPage({ searchParams }) {
         {!confirmed && (
           <section className="card">
             <h2>휴가 등록</h2>
-            <LeaveForm key={ym} action={addLeaveAction} defaultDate={defaultDate} ym={ym} />
+            <LeaveForm key={`${ym}:${records.map((r) => r.id).join(',')}`} action={addLeaveAction} ym={ym} today={todayKST()} marks={marksOf(records)} />
           </section>
         )}
 

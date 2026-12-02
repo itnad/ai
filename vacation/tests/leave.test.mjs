@@ -1,57 +1,51 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { planLeave, splitByMonth, countWorkdays, findConflict } from '../src/lib/leave.js';
-import { currentYm, todayKST, addMonths, lastDayOfMonth, isValidDate } from '../src/lib/dates.js';
+import { planDays, findConflict, isWeekend } from '../src/lib/leave.js';
+import { currentYm, todayKST, addMonths, lastDayOfMonth, isValidDate, formatDatesShort, formatRangeShort } from '../src/lib/dates.js';
 
-const holidays = new Set(['2026-12-25', '2027-01-01']);
-
-test('주말과 공휴일은 휴가 일수에서 빠진다', () => {
-  // 2026-12-21(월) ~ 12-27(일), 25일 성탄절
-  assert.equal(countWorkdays('2026-12-21', '2026-12-27', holidays), 4);
-});
-
-test('달을 넘기는 휴가는 월별로 나뉜다', () => {
-  assert.deepEqual(splitByMonth('2026-12-30', '2027-01-04'), [
-    { start: '2026-12-30', end: '2026-12-31' },
-    { start: '2027-01-01', end: '2027-01-04' },
+test('고른 날짜마다 하루, 반차는 0.5일', () => {
+  assert.deepEqual(planDays({ type: 'annual', dates: ['2026-12-03', '2026-12-01', '2026-12-02'] }).days, [
+    { date: '2026-12-01', days: 1 },
+    { date: '2026-12-02', days: 1 },
+    { date: '2026-12-03', days: 1 },
   ]);
-  const plan = planLeave({ type: 'annual', start: '2026-12-30', end: '2027-01-04' }, holidays);
-  // 12/30(수), 12/31(목) = 2일 / 1/1 공휴일, 1/2~3 주말, 1/4(월) = 1일
-  assert.deepEqual(plan.pieces.map((p) => p.days), [2, 1]);
+  assert.deepEqual(planDays({ type: 'pm_half', dates: ['2026-12-04'] }).days, [{ date: '2026-12-04', days: 0.5 }]);
 });
 
-test('근무일이 없는 조각은 저장하지 않는다', () => {
-  // 2026-10-31(토) ~ 11-02(월)
-  const plan = planLeave({ type: 'annual', start: '2026-10-31', end: '2026-11-02' }, holidays);
-  assert.equal(plan.pieces.length, 1);
-  assert.equal(plan.pieces[0].start, '2026-11-01');
-  assert.equal(plan.pieces[0].days, 1);
+test('같은 날짜를 두 번 골라도 하루로 센다', () => {
+  assert.equal(planDays({ type: 'annual', dates: ['2026-12-01', '2026-12-01'] }).days.length, 1);
 });
 
-test('반차는 0.5일, 종료일은 무시', () => {
-  const plan = planLeave({ type: 'am_half', start: '2026-11-27', end: '2026-11-30' }, holidays);
-  assert.deepEqual(plan.pieces, [{ start: '2026-11-27', end: '2026-11-27', days: 0.5 }]);
+test('공휴일은 따로 빼지 않는다 (직원이 고른 날만 센다)', () => {
+  // 2026-12-25 성탄절(금)을 골랐다면 그대로 하루
+  assert.equal(planDays({ type: 'annual', dates: ['2026-12-24', '2026-12-25'] }).days.length, 2);
 });
 
-test('주말이나 공휴일 반차는 거부', () => {
-  assert.ok(planLeave({ type: 'pm_half', start: '2026-11-28' }, holidays).error);
-  assert.ok(planLeave({ type: 'pm_half', start: '2026-12-25' }, holidays).error);
-});
-
-test('잘못된 입력은 거부', () => {
-  assert.ok(planLeave({ type: 'nope', start: '2026-11-27' }, holidays).error);
-  assert.ok(planLeave({ type: 'annual', start: '2026-02-30' }, holidays).error);
-  assert.ok(planLeave({ type: 'annual', start: '2026-11-27', end: '2026-11-26' }, holidays).error);
-  assert.ok(planLeave({ type: 'annual', start: '2026-11-28', end: '2026-11-29' }, holidays).error);
-  assert.ok(planLeave({ type: 'annual', start: '2026-01-01', end: '2026-06-30' }, holidays).error);
+test('주말, 빈 선택, 잘못된 입력은 거부', () => {
+  assert.ok(isWeekend('2026-12-05') && isWeekend('2026-12-06') && !isWeekend('2026-12-07'));
+  assert.ok(planDays({ type: 'annual', dates: ['2026-12-05'] }).error);
+  assert.ok(planDays({ type: 'annual', dates: [] }).error);
+  assert.ok(planDays({ type: 'nope', dates: ['2026-12-01'] }).error);
+  assert.ok(planDays({ type: 'annual', dates: ['2026-02-30'] }).error);
+  const many = Array.from({ length: 40 }, (_, i) => `2027-0${1 + Math.floor(i / 20)}-${String((i % 20) + 1).padStart(2, '0')}`);
+  assert.ok(planDays({ type: 'annual', dates: many }).error);
 });
 
 test('겹치는 기록 판정: 같은 날 오전·오후 반차만 허용', () => {
   const am = [{ type: 'am_half', start_date: '2026-11-27', end_date: '2026-11-27' }];
-  assert.equal(findConflict('pm_half', '2026-11-27', '2026-11-27', am), null);
-  assert.ok(findConflict('am_half', '2026-11-27', '2026-11-27', am));
-  assert.ok(findConflict('annual', '2026-11-26', '2026-11-27', am));
-  assert.equal(findConflict('annual', '2026-11-30', '2026-11-30', am), null);
+  assert.equal(findConflict('pm_half', '2026-11-27', am), null);
+  assert.ok(findConflict('am_half', '2026-11-27', am));
+  assert.ok(findConflict('annual', '2026-11-27', am));
+  assert.equal(findConflict('annual', '2026-11-30', am), null);
+  // 예전 기간 기록과도 겹침을 판정한다
+  const range = [{ type: 'annual', start_date: '2026-11-23', end_date: '2026-11-25' }];
+  assert.ok(findConflict('pm_half', '2026-11-24', range));
+});
+
+test('날짜 표시', () => {
+  assert.equal(formatDatesShort(['2026-11-24', '2026-11-23', '2026-11-27']), '11/23·24·27');
+  assert.equal(formatDatesShort(['2026-11-30', '2026-12-01']), '11/30·12/1');
+  assert.equal(formatRangeShort('2026-11-23', '2026-11-24'), '11/23~24');
 });
 
 test('날짜 도우미', () => {
@@ -59,14 +53,6 @@ test('날짜 도우미', () => {
   assert.equal(addMonths('2026-01', -1), '2025-12');
   assert.equal(lastDayOfMonth('2028-02'), '2028-02-29');
   assert.equal(isValidDate('2026-13-01'), false);
-  // 한국 시간 자정 직후는 이미 다음 날
   assert.equal(todayKST(new Date('2026-11-30T15:30:00Z')), '2026-12-01');
   assert.equal(currentYm(new Date('2026-11-30T15:30:00Z')), '2026-12');
-});
-
-test('짧은 기간 표시', async () => {
-  const { formatRangeShort } = await import('../src/lib/dates.js');
-  assert.equal(formatRangeShort('2026-11-27', '2026-11-27'), '11/27');
-  assert.equal(formatRangeShort('2026-11-23', '2026-11-24'), '11/23~24');
-  assert.equal(formatRangeShort('2026-11-30', '2026-12-02'), '11/30~12/2');
 });
