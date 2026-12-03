@@ -15,10 +15,11 @@ protected_paths:            # 쓰기는 files.write_protected 단계
   - ${NEWAI_HOME}/bin
   - ${NEWAI_HOME}/config.yaml
   - ${NEWAI_HOME}/secrets.yaml
+  - ${NEWAI_HOME}/server.token
   - ${NEWAI_HOME}/pipelines
   - ${NEWAI_HOME}/newai.db
 
-secret_files: [".env", ".env.*", "*.pem", "*.key", "*.pfx", "*.p12", "id_rsa*", "id_ed25519*", "id_ecdsa*", "credentials*.json", ".npmrc", ".pypirc", ".netrc", "secrets.yaml"]
+secret_files: [".env", ".env.*", "*.pem", "*.key", "*.pfx", "*.p12", "id_rsa*", "id_ed25519*", "id_ecdsa*", "credentials*.json", ".npmrc", ".pypirc", ".netrc", "secrets.yaml", "server.token"]
 secret_files_exclude: [".env.example", ".env.sample", ".env.template", "*.pub"]
 
 bash:

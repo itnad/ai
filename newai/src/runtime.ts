@@ -19,6 +19,7 @@ import { loadRoles, ROLE_NAMES, type RolesFile } from './runner/roles.ts';
 import { Runner, type RunnerEvent } from './runner/runner.ts';
 import { ClaudeSizer, type Sizer } from './runner/sizer.ts';
 import { ClaudeTail, type TailConverter } from './runner/tail.ts';
+import { ClaudeAnalyzer, type ServerAnalyzer } from './servers/servers.ts';
 
 export interface Runtime {
   paths: Paths;
@@ -42,6 +43,7 @@ export interface RuntimeOptions {
   tail?: TailConverter;
   onEvent?: (e: RunnerEvent) => void;
   skipEnvDetect?: boolean;
+  serverAnalyzer?: ServerAnalyzer;
 }
 
 export async function createRuntime(o: RuntimeOptions = {}): Promise<Runtime> {
@@ -81,6 +83,7 @@ export async function createRuntime(o: RuntimeOptions = {}): Promise<Runtime> {
     envSummary,
     onEvent: o.onEvent,
     modelOverride: o.modelOverride,
+    serverAnalyzer: o.serverAnalyzer ?? new ClaudeAnalyzer(judge),
   });
   return { paths, L, config, roles, policy, db, engine, runner, envSummary };
 }

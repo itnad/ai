@@ -41,6 +41,7 @@ const HELP = `사용법: harness <명령> [옵션]
   check-web <주소> [동작...]     실제 브라우저로 웹 화면 확인(자세히: harness check-web --help)
   keytest                        누른 키의 바이트와 해석 결과 보기(화살표 문제 진단)
   pipeline list | check [이름]   파이프라인 목록, 파일 검사
+  servers list | check [이름]    등록한 서버 목록, 지금 점검(--analyze: 문제 원인을 판단 모델로 정리)
   clean [--days <일>] [--yes]    끝난 작업의 worktree·임시 파일·오래된 스크린샷 정리(목록 확인 후 삭제)
   help                           이 도움말
 
@@ -307,6 +308,35 @@ export async function main(argv: string[]): Promise<number> {
           out(`${pl.name}: 문제 없음${pl.description ? ` (${pl.description})` : ''}`);
           pl.stages.forEach((s, i) => out(`  ${i + 1}. ${stageTitle(s)}(${s.id}) ${s.action ? '하네스가 직접' : `역할 ${stageRole(s)}`}${s.model ? `, 모델 ${s.model}` : ''}${s.output ? ` → ${s.output}` : ''}${s.verdict ? `, 실패 시 ${s.verdict.fix_stage}에서 고침(최대 ${s.verdict.max_retries}번)` : ''}`));
           return 0;
+        }
+        break;
+      }
+      case 'servers': {
+        const p = paths(a);
+        ensureHome(p);
+        const L = layout(p.home);
+        const { loadServers, checkServer, hasProblem, renderServerReport, ClaudeAnalyzer } = await import('../servers/servers.ts');
+        const servers = loadServers(L.servers);
+        if (sub === 'list' || !sub) {
+          if (!servers.length) out('등록된 서버가 없습니다. 데이터 폴더의 servers.yaml에 추가하세요.');
+          for (const s of servers) out(`${s.name}  ${s.url}  일정 ${s.schedule ?? '-'}  로그 명령 ${s.log_command ? (s.log_command_allowed ? '허용' : '등록됨(실행 꺼짐)') : '없음'}`);
+          return 0;
+        }
+        if (sub === 'check') {
+          const want = a._[2];
+          const targets = servers.filter((s) => !want || s.name === want);
+          if (!targets.length) { err(want ? `등록되지 않은 서버입니다: ${want}` : '등록된 서버가 없습니다.'); return 2; }
+          const results = await Promise.all(targets.map((s) => checkServer(s)));
+          const bad = results.filter(hasProblem);
+          let analysis = null;
+          if (bad.length && a.opts.analyze) {
+            const cfg = loadConfig(L.config);
+            analysis = await new ClaudeAnalyzer({ model: cfg.scoring.model, sandboxDir: L.judgeSandbox }).analyze(bad).catch((e: Error) => { err(`원인 정리 실패: ${e.message}`); return null; });
+          }
+          out(renderServerReport(results, analysis).split('\n## ')[0].trim());
+          if (bad.length) out(`문제: ${bad.map((r) => `${r.name}(${[...r.health.problems, ...r.log.problems].join(', ')})`).join(' / ')}`);
+          if (analysis) out(`원인 정리: ${analysis.summary}`);
+          return bad.length ? 1 : 0;
         }
         break;
       }

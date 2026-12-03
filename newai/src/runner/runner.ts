@@ -27,6 +27,8 @@ import { collectChanges, headCommit } from './changes.ts';
 import { createHash } from 'node:crypto';
 import { fixPrompt, loadPipeline, missingDocPrompt, stagePrompt, stageRole, stageTitle, type StageDef } from '../pipeline/pipeline.ts';
 import { harnessCommit, prepareWorktree, type Worktree } from '../queue/worktree.ts';
+import { parseReleaser, readRelease, releaseInfo, releaseTarget, writeRelease } from '../release/release.ts';
+import { checkServer, hasProblem, loadServers, renderServerReport, type Analysis, type ServerAnalyzer } from '../servers/servers.ts';
 import { completionCheck, detectTailQuestion, extractPending, parseFindings, parseVerdicts, sensitiveReasons, type Finding, type Verdicts } from './checks.ts';
 import { costByRole, recordCost, spentSince } from './cost.ts';
 import type { SessionDriver, TurnResult } from './driver.ts';
@@ -36,7 +38,7 @@ import { ROLE_KO, type RoleName, type RolesFile } from './roles.ts';
 import { countProjectFiles, type Size, type Sizer } from './sizer.ts';
 import { STOP_LABEL, type TailConverter } from './tail.ts';
 
-export interface RunnerEvent { jobId: string; type: 'phase' | 'tool' | 'text' | 'interrupt' | 'check' | 'verdict' | 'review' | 'size' | 'done'; role?: RoleName; text: string }
+export interface RunnerEvent { jobId: string; type: 'phase' | 'tool' | 'text' | 'interrupt' | 'check' | 'verdict' | 'review' | 'size' | 'done' | 'server'; role?: RoleName; text: string }
 
 export interface RunnerDeps {
   db: DatabaseSync;
@@ -52,6 +54,8 @@ export interface RunnerDeps {
   envSummary?: string;
   /** 에이전트에게 알려 줄 check-web 명령 */
   checkWebCmd?: string;
+  /** 서버 검토에서 문제가 있을 때 원인을 정리하는 판단 모델 */
+  serverAnalyzer?: ServerAnalyzer;
   /** 시험용: 단계별 모델 지정까지 덮어쓰는 모델(설정 파일은 그대로) */
   modelOverride?: string;
   clock?: Clock;
@@ -104,19 +108,30 @@ interface RunCtx {
   worktree: Worktree | null;
 }
 
+export function blankReport(jobId: string, reportPath: string): JobReport {
+  return {
+    jobId, status: 'running', size: 'small', sizeReason: '', language: 'ko', implementerReport: '', completionMissing: [], followups: 0, tailQuestions: 0,
+    tests: [], debugRuns: 0, review: { ran: false, reasons: [], findings: [], fixed: false }, interruptions: [], costUsd: 0, costByRole: {},
+    pendingItems: null, humanItems: [], autoDecisions: [], reportPath, stages: [], worktree: null, commit: null,
+  };
+}
+
 const phase = (role: RoleName, sessionId: string | null = null): Phase => ({ role, sessionId, toolUses: [], deferred: [] });
 
 function fileHash(f: string): string | null {
   try { return createHash('sha256').update(fs.readFileSync(f)).digest('hex'); } catch { return null; }
 }
-/** 문서가 비어 있지 않고, 내용이 바뀌었거나 이 단계가 시작된 뒤 다시 쓰였는지(같은 결과로 다시 쓴 검증 문서도 인정) */
-function docUpdated(f: string, before: string | null, startedAt: number): boolean {
-  const now = fileHash(f);
-  if (!now) return false;
-  let st: fs.Stats;
-  try { st = fs.statSync(f); } catch { return false; }
-  if (st.size < 20) return false;
-  return now !== before || st.mtimeMs >= startedAt - 5;
+interface DocStamp { hash: string | null; mtimeMs: number | null }
+function docStamp(f: string): DocStamp {
+  try { return { hash: fileHash(f), mtimeMs: fs.statSync(f).mtimeMs }; } catch { return { hash: null, mtimeMs: null }; }
+}
+/** 문서가 비어 있지 않고, 내용이 바뀌었거나 다시 쓰였는지(같은 결과로 다시 쓴 검증 문서도 인정).
+ *  수정 시각은 파일 시스템의 같은 시계끼리만 비교한다(Date.now와 비교하면 시계 차이로 틀릴 수 있음). */
+function docUpdated(f: string, before: DocStamp): boolean {
+  const now = docStamp(f);
+  if (!now.hash) return false;
+  try { if (fs.statSync(f).size < 20) return false; } catch { return false; }
+  return now.hash !== before.hash || before.mtimeMs === null || (now.mtimeMs ?? 0) > before.mtimeMs;
 }
 const startOfToday = (now: number) => { const d = new Date(now); d.setHours(0, 0, 0, 0); return d; };
 
@@ -144,6 +159,7 @@ export class Runner {
     const { db, config } = this.d;
     const job = getJob(db, jobId);
     if (!job) throw new Error(`없는 작업입니다: ${jobId}`);
+    if (job.kind === 'server-check') return this.runServerCheck(jobId, job.meta);
     const project = job.projectId ? getProject(db, job.projectId) : null;
     if (!project) throw new Error(`작업의 프로젝트를 찾지 못했습니다: ${jobId}`);
     const workdir = project.path;
@@ -171,6 +187,11 @@ export class Runner {
     setJobStatus(db, jobId, 'running');
 
     try {
+      if (job.kind === 'release') {
+        await this.runReleasePrep(ctx, String(job.meta.targetJobId ?? ''));
+        report.status = 'done';
+        return this.done(ctx);
+      }
       const routing = config.roles.routing;
       const pipelineJob = job.kind === 'pipeline';
       if (pipelineJob) {
@@ -246,6 +267,83 @@ export class Runner {
     return r ? `[결과물 사용 방식: ${JSON.parse(r.payload).answer}]\n${request}` : request;
   }
 
+  // ───── 릴리스 준비(F9.3, F10.6, F10.7) ─────
+  private async runReleasePrep(ctx: RunCtx, targetJobId: string): Promise<void> {
+    const { db } = this.d;
+    const L = layout(this.d.paths.home);
+    const target = getJob(db, targetJobId);
+    const t = target ? releaseTarget(db, targetJobId) : null;
+    if (!target || !t) throw new NeedsHuman('릴리스할 변경이 없습니다(대상 작업이 없거나 커밋이 있는 저장소가 아님).');
+    const info = releaseInfo(t);
+    if (!info.ahead) throw new NeedsHuman(`릴리스할 커밋이 없습니다(${t.branch}).${info.uncommitted.length ? ` 커밋하지 않은 변경 ${info.uncommitted.length}개가 있습니다(/commit on 뒤 다시 작업하거나 직접 커밋).` : ''}`);
+    ctx.workdir = t.dir;
+    ctx.report.size = 'medium';
+    ctx.report.sizeReason = `릴리스 준비: ${t.branch}`;
+    // 릴리스 전 품질·보안 리뷰는 설정과 무관하게 항상
+    this.emit({ jobId: ctx.jobId, type: 'phase', role: 'reviewer', text: `릴리스 전 품질·보안 리뷰(${t.branch}, 커밋 ${info.ahead}개)` });
+    const rr = await this.turn(ctx, phase('reviewer'), P.reviewerPrompt(info.diff, ['릴리스 전 검토(항상)']));
+    const findings = parseFindings(rr.text);
+    fs.writeFileSync(path.join(ctx.reportDir, 'reviewer.md'), rr.text);
+    ctx.report.review = { ran: true, reasons: ['릴리스 전 검토(항상)'], findings, fixed: false };
+    const verdicts = (db.prepare("SELECT payload FROM events WHERE job_id = ? AND type = 'verdict' ORDER BY id").all(targetJobId) as { payload: string }[])
+      .map((r) => JSON.parse(r.payload) as { attempt: number; overall: string; criteria: { name: string; pass: boolean }[] })
+      .map((v) => `- ${v.attempt}번째: ${v.overall === 'pass' ? '통과' : '실패'} (${v.criteria.map((c) => `${c.name}=${c.pass ? '통과' : '실패'}`).join('; ')})`).join('\n');
+    this.emit({ jobId: ctx.jobId, type: 'phase', role: 'releaser', text: '릴리스 정리(PR 제목·본문·사람이 확인할 항목)' });
+    const lr = await this.turn(ctx, phase('releaser'), P.releaserPrompt({
+      request: target.request, commits: info.commits, diffstat: info.diffstat, verdicts,
+      findings: findings.map((f) => `- [${f.severity}/${f.category}] ${f.location}: ${f.content}`).join('\n'),
+    }));
+    fs.writeFileSync(path.join(ctx.reportDir, 'releaser.md'), lr.text);
+    const parsed = parseReleaser(lr.text);
+    const blocked = findings.some((f) => f.severity === '높음' && /보안/.test(f.category));
+    const prev = readRelease(L, targetJobId);
+    await writeRelease(L, targetJobId, {
+      prepJobId: ctx.jobId, preparedAt: new Date().toISOString(), findings, summary: lr.text,
+      prTitle: parsed.title || target.request.split('\n')[0].slice(0, 70), prBody: parsed.body || lr.text, humanItems: parsed.humanItems,
+      blocked, acknowledgedAt: blocked ? undefined : prev.acknowledgedAt,
+    });
+    ctx.report.implementerReport = lr.text;
+    ctx.report.humanItems.push(...parsed.humanItems);
+    if (blocked) ctx.report.humanItems.push('보안 지적(높음)이 있어 사람이 확인하기 전까지 push 버튼이 잠겨 있습니다.');
+  }
+
+  // ───── 서버 검토(F9.4) ─────
+  private async runServerCheck(jobId: string, meta: Record<string, unknown>): Promise<JobReport> {
+    const { db } = this.d;
+    const L = layout(this.d.paths.home);
+    const reportDir = path.join(L.reports, jobId);
+    fs.mkdirSync(reportDir, { recursive: true });
+    const report = blankReport(jobId, path.join(reportDir, 'report.md'));
+    setJobStatus(db, jobId, 'running');
+    try {
+      const want = Array.isArray(meta.servers) ? (meta.servers as string[]) : null;
+      const servers = loadServers(L.servers).filter((s) => !want || want.includes(s.name));
+      if (!servers.length) throw new Error(want ? `등록되지 않은 서버입니다: ${want.join(', ')}` : '등록된 서버가 없습니다(servers.yaml).');
+      this.emit({ jobId, type: 'server', text: `서버 검토 시작: ${servers.map((s) => s.name).join(', ')}` });
+      const results = await Promise.all(servers.map((s) => checkServer(s)));
+      for (const r of results) db.prepare('INSERT INTO kv(key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value').run(`server.last.${r.name}`, JSON.stringify({ ...r, jobId }));
+      const bad = results.filter(hasProblem);
+      let analysis: Analysis | null = null;
+      let note: string | undefined;
+      if (bad.length && this.d.serverAnalyzer) {
+        try { analysis = await this.d.serverAnalyzer.analyze(bad); } catch (e) { note = `원인 정리를 하지 못했습니다: ${(e as Error).message}`; }
+      }
+      fs.writeFileSync(report.reportPath, renderServerReport(results, analysis, note));
+      report.humanItems = bad.flatMap((r) => [...r.health.problems, ...r.log.problems].map((p) => `${r.name}: ${p}`));
+      report.status = bad.length ? 'needs_human' : 'done';
+      report.implementerReport = analysis?.summary ?? '';
+      this.emit({ jobId, type: 'server', text: bad.length ? `서버 문제 ${bad.length}곳: ${report.humanItems.join(' / ')}` : `서버 ${results.length}곳 모두 정상` });
+    } catch (e) {
+      report.status = 'failed';
+      report.humanItems.push(`서버 검토 실패: ${(e as Error).message}`);
+      fs.writeFileSync(report.reportPath, `# 서버 검토\n\n${report.humanItems.join('\n')}\n`);
+    }
+    setJobStatus(db, jobId, report.status);
+    logEvent(db, jobId, 'done', { status: report.status, humanItems: report.humanItems });
+    this.emit({ jobId, type: 'done', text: `작업 끝: ${report.status}` });
+    return report;
+  }
+
   // ───── 파이프라인(F5) ─────
   private async runPipeline(ctx: RunCtx, request: string, recovering: boolean): Promise<boolean> {
     const { db, roles } = this.d;
@@ -310,14 +408,13 @@ export class Runner {
   /** 단계 실행 + 결과 문서가 새로 쓰였는지 확인(안 쓰였으면 같은 대화로 한 번 더) */
   private async stageTurn(ctx: RunCtx, ph: Phase, st: StageDef, prompt: string): Promise<TurnResult> {
     const out = st.output ? path.join(ctx.workdir, st.output) : null;
-    const before = out ? fileHash(out) : null;
-    const startedAt = Date.now();
+    const before = out ? docStamp(out) : { hash: null, mtimeMs: null };
     let r = await this.turn(ctx, ph, prompt);
     if (ph.sessionId) logEvent(this.d.db, ctx.jobId, 'stage_session', { id: st.id, role: ph.role, sessionId: ph.sessionId });
-    if (out && !docUpdated(out, before, startedAt)) {
+    if (out && !docUpdated(out, before)) {
       this.emit({ jobId: ctx.jobId, type: 'check', role: ph.role, text: `${st.output}가 새로 쓰이지 않아 다시 요청` });
       r = await this.turn(ctx, ph, missingDocPrompt(st.output!));
-      if (!docUpdated(out, before, startedAt)) throw new NeedsHuman(`${stageTitle(st)} 단계의 결과 문서(${st.output})가 새로 쓰이지 않았습니다.`);
+      if (!docUpdated(out, before)) throw new NeedsHuman(`${stageTitle(st)} 단계의 결과 문서(${st.output})가 새로 쓰이지 않았습니다.`);
     }
     if (out) fs.copyFileSync(out, path.join(ctx.reportDir, `${st.id}.md`));
     return r;

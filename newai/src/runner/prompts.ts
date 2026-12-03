@@ -90,6 +90,21 @@ export function reviewerPrompt(diff: string, reasons: string[]): string {
   ].join('\n');
 }
 
+export function releaserPrompt(o: { request: string; commits: string[]; diffstat: string; verdicts: string; findings: string }): string {
+  return [
+    '릴리스를 준비합니다. 아래 정보를 읽고(필요하면 git log·git diff로 직접 확인) 사람이 빨리 검토할 수 있게 정리하세요. 파일은 고치지 않습니다.',
+    '', '## 원래 요청', o.request,
+    '', '## 커밋', ...(o.commits.length ? o.commits.map((c) => `- ${c}`) : ['- (없음)']),
+    '', '## 바뀐 파일', '```', o.diffstat.slice(0, 4000), '```',
+    '', '## 검증 결과', o.verdicts || '(기록 없음)',
+    '', '## 품질·보안 리뷰 지적', o.findings || '지적 없음',
+    '', '## 출력 형식(그대로)',
+    '제목: <PR 제목 한 줄, 70자 이내>',
+    '## PR 본문', '<무엇을 왜 바꿨는지, 바뀐 파일, 검증 결과, 주의할 점>',
+    '## 사람이 확인할 항목', '- <push 전에 사람이 볼 것. 없으면 "없음">',
+  ].join('\n');
+}
+
 export function followupPrompt(missing: string[]): string {
   return `보고에 다음이 빠져 있습니다. 빠진 부분을 채우고(필요하면 실제로 실행해서) 보고를 다시 써 주세요.\n${missing.map((m) => `- ${m}`).join('\n')}`;
 }

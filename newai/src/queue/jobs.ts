@@ -3,20 +3,20 @@ import type { DatabaseSync } from 'node:sqlite';
 
 export type JobStatus = 'queued' | 'running' | 'waiting_decision' | 'suspended' | 'done' | 'needs_human' | 'failed' | 'cancelled';
 export interface Job {
-  id: string; projectId: string | null; kind: 'chat' | 'pipeline' | 'server-check' | 'batch'; request: string; status: JobStatus;
+  id: string; projectId: string | null; kind: 'chat' | 'pipeline' | 'server-check' | 'batch' | 'release'; meta: Record<string, unknown>; request: string; status: JobStatus;
   sessionId: string | null; conversationId: string | null; attempt: number; costUsd: number; createdAt: string; startedAt: string | null; finishedAt: string | null;
 }
 
 const row = (r: Record<string, unknown>): Job => ({
-  id: String(r.id), projectId: (r.project_id as string | null) ?? null, kind: r.kind as Job['kind'], request: String(r.request), status: r.status as JobStatus,
+  id: String(r.id), projectId: (r.project_id as string | null) ?? null, kind: r.kind as Job['kind'], meta: r.meta ? JSON.parse(String(r.meta)) : {}, request: String(r.request), status: r.status as JobStatus,
   sessionId: (r.session_id as string | null) ?? null, conversationId: (r.conversation_id as string | null) ?? null, attempt: Number(r.attempt), costUsd: Number(r.cost_usd),
   createdAt: String(r.created_at), startedAt: (r.started_at as string | null) ?? null, finishedAt: (r.finished_at as string | null) ?? null,
 });
 
-export function createJob(db: DatabaseSync, o: { projectId: string; request: string; kind?: Job['kind']; afterJobId?: string | null; conversationId?: string | null }): Job {
+export function createJob(db: DatabaseSync, o: { projectId: string | null; request: string; kind?: Job['kind']; afterJobId?: string | null; conversationId?: string | null; meta?: Record<string, unknown> }): Job {
   const id = `job_${new Date().toISOString().slice(0, 10).replace(/-/g, '')}_${randomUUID().slice(0, 6)}`;
-  db.prepare('INSERT INTO jobs(id, project_id, kind, request, status, after_job_id, conversation_id, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
-    .run(id, o.projectId, o.kind ?? 'chat', o.request, 'queued', o.afterJobId ?? null, o.conversationId ?? null, new Date().toISOString());
+  db.prepare('INSERT INTO jobs(id, project_id, kind, request, status, after_job_id, conversation_id, meta, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)')
+    .run(id, o.projectId, o.kind ?? 'chat', o.request, 'queued', o.afterJobId ?? null, o.conversationId ?? null, o.meta ? JSON.stringify(o.meta) : null, new Date().toISOString());
   return getJob(db, id)!;
 }
 

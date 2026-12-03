@@ -20,6 +20,8 @@ import type { MessageLog } from './messages.ts';
 import { activeJobInConversation, createConversation, getConversation, latestConversation, listConversations, listMessages, touchConversation } from '../queue/conversations.ts';
 import { allFlags, setFlag, type FlagName } from '../core/flags.ts';
 import { dailyReport } from './daily.ts';
+import { ConfirmTokens, createPullRequest, pushBranch, readRelease, releaseInfo, releaseTarget, writeRelease } from '../release/release.ts';
+import { loadServers } from '../servers/servers.ts';
 
 const WEB_DIR = fileURLToPath(new URL('../web/', import.meta.url));
 const MIME: Record<string, string> = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.svg': 'image/svg+xml' };
@@ -34,6 +36,8 @@ export interface ServerDeps {
   status: () => { restartPending: boolean };
   onStopRequest?: () => void;
   messages?: () => MessageLog | null;
+  /** servers.yaml의 일정을 다시 읽는다 */
+  reloadServers?: () => void;
 }
 
 export interface NewaiServer {
@@ -69,6 +73,7 @@ export function startServer(d: ServerDeps, o: { port: number; host?: string }): 
   const { rt, queue, scheduler, watcher, token } = d;
   const { db, engine } = rt;
   const clients = new Set<WebSocket>();
+  const tokens = new ConfirmTokens();
   let port = o.port;
 
   const broadcast = (type: string, data: unknown) => {
@@ -147,6 +152,78 @@ export function startServer(d: ServerDeps, o: { port: number; host?: string }): 
         broadcast('settings.changed', { ...settings(), flags: allFlags(db) });
         return allFlags(db);
       }
+    }
+    if (a === 'release') {
+      const FIN = ['done', 'needs_human'];
+      if (!id && m === 'GET') {
+        const jobs = db.prepare("SELECT j.id, j.request, j.status, j.kind, p.name AS project FROM jobs j JOIN projects p ON p.id = j.project_id WHERE j.kind IN ('chat','pipeline') AND j.status IN ('done','needs_human') ORDER BY j.created_at DESC LIMIT 30").all() as { id: string; request: string; status: string; kind: string; project: string }[];
+        const out = [];
+        for (const j of jobs) {
+          const t = releaseTarget(db, j.id);
+          if (!t) continue;
+          const info = releaseInfo(t, 0);
+          const st = readRelease(rt.L, j.id);
+          if (!info.ahead && !st.pushedAt) continue;
+          out.push({ ...j, branch: t.branch, targetKind: t.kind, ahead: info.ahead, prepared: !!st.preparedAt, blocked: !!st.blocked && !st.acknowledgedAt, pushed: !!st.pushedAt, prUrl: st.prUrl ?? null });
+        }
+        return out;
+      }
+      const job = id ? getJob(db, id) : null;
+      if (!job) throw new HttpError(404, '없는 작업입니다.');
+      const t = releaseTarget(db, id);
+      if (!t) throw new HttpError(404, '릴리스할 대상이 없습니다(커밋이 있는 저장소의 작업만 릴리스할 수 있습니다).');
+      const st = readRelease(rt.L, id);
+      if (!sub && m === 'GET') {
+        const info = releaseInfo(t);
+        const verdicts = (db.prepare("SELECT payload FROM events WHERE job_id = ? AND type = 'verdict' ORDER BY id").all(id) as { payload: string }[]).map((r) => JSON.parse(r.payload));
+        const decisions = db.prepare('SELECT source, question, answer, resolved_by, created_at FROM decisions WHERE job_id = ? ORDER BY created_at').all(id);
+        const prep = st.prepJobId ? getJob(db, st.prepJobId) : null;
+        return { job, target: { kind: t.kind, branch: t.branch, base: t.base, remote: t.remote, remoteUrl: t.remoteUrl, github: t.github, dir: t.dir }, info, state: st, verdicts, decisions, prep, confirmToken: tokens.issue(id) };
+      }
+      if (sub === 'prepare' && m === 'POST') {
+        const prepJob = createJob(db, { projectId: job.projectId, request: `릴리스 준비: ${job.request.split('\n')[0].slice(0, 60)}`, kind: 'release', meta: { targetJobId: id } });
+        await writeRelease(rt.L, id, { prepJobId: prepJob.id });
+        broadcast('job.updated', prepJob);
+        queue.tick();
+        return prepJob;
+      }
+      if (m === 'POST' && (sub === 'ack' || sub === 'push' || sub === 'pr')) {
+        const b = await readJson(req);
+        if (!tokens.consume(id, b.confirmToken)) throw new HttpError(409, '확인 토큰이 맞지 않거나 만료되었습니다. 화면을 새로 고친 뒤 다시 누르세요.');
+        if (sub === 'ack') { const s2 = await writeRelease(rt.L, id, { acknowledgedAt: new Date().toISOString() }); broadcast('release.updated', { jobId: id }); return s2; }
+        if (sub === 'push') {
+          if (!st.preparedAt) throw new HttpError(409, '먼저 릴리스 검토 준비(품질·보안 리뷰와 릴리스 정리)를 하세요.');
+          if (st.blocked && !st.acknowledgedAt) throw new HttpError(409, '보안 지적(높음)을 먼저 확인하세요.');
+          const r = pushBranch(t);
+          const s2 = await writeRelease(rt.L, id, r.ok ? { pushedAt: new Date().toISOString(), pushOutput: r.output } : { pushOutput: r.output });
+          broadcast('release.updated', { jobId: id });
+          if (!r.ok) throw new HttpError(502, `push 실패: ${r.output}`);
+          return s2;
+        }
+        if (!st.pushedAt) throw new HttpError(409, '먼저 push하세요.');
+        const r = createPullRequest(t, { title: typeof b.title === 'string' && b.title.trim() ? b.title.trim() : st.prTitle ?? job.request.slice(0, 70), body: typeof b.body === 'string' ? b.body : st.prBody ?? '' });
+        if (!r.ok) throw new HttpError(502, `PR 생성 실패: ${r.output}`);
+        const s2 = await writeRelease(rt.L, id, { prUrl: r.url });
+        broadcast('release.updated', { jobId: id });
+        return s2;
+      }
+    }
+    if (a === 'servers') {
+      if (!id && m === 'GET') {
+        try {
+          const servers = loadServers(rt.L.servers);
+          return { servers: servers.map((s) => ({ ...s, last: JSON.parse((db.prepare('SELECT value FROM kv WHERE key = ?').get(`server.last.${s.name}`) as { value: string } | undefined)?.value ?? 'null') })) };
+        } catch (e) { return { servers: [], error: (e as Error).message }; }
+      }
+      if (id === 'check' && m === 'POST') {
+        const b = await readJson(req);
+        const name = typeof b.name === 'string' && b.name ? b.name : null;
+        const job = createJob(db, { projectId: null, request: `서버 검토${name ? `: ${name}` : ''}`, kind: 'server-check', meta: name ? { servers: [name] } : {} });
+        broadcast('job.updated', job);
+        queue.tick();
+        return job;
+      }
+      if (id === 'reload' && m === 'POST') { d.reloadServers?.(); return { ok: true }; }
     }
     if (a === 'reports' && id === 'daily' && m === 'GET') return { markdown: dailyReport(rt, url.searchParams.get('date')) };
     if (a === 'projects' && !id) {

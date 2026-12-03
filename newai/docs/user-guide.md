@@ -1,6 +1,6 @@
 # newai 사용 설명서 (초안)
 
-> **상태: 구현 중.** 지금 동작하는 것은 `newai` 대화 화면(터미널·웹), 파이프라인(`/p`), `harness doctor/init/policy check/config/run/start/stop/status/open/check-web/keytest/pipeline/clean`이다. 릴리스(push·PR 버튼)와 서버 검토는 ⑦ 단계에서 추가된다. 나머지는 각 구현 단계가 끝날 때 실제 동작에 맞춰 고친다.
+> **상태: 구현 중.** 지금 동작하는 것은 `newai` 대화 화면(터미널·웹), 파이프라인(`/p`), 릴리스(push·PR 버튼), 서버 검토, `harness doctor/init/policy check/config/run/start/stop/status/open/check-web/keytest/pipeline/clean/servers`다. 알림·브리지·원격 응답·자동 실행은 ⑧ 단계에서 추가된다. 나머지는 각 구현 단계가 끝날 때 실제 동작에 맞춰 고친다.
 
 ## 1. 설치
 
@@ -90,7 +90,29 @@ newai
 
 ## 5. 검토와 push
 
-push와 PR 생성은 newai가 하지 않는다. 대시보드의 "릴리스" 화면에서 변경 내용과 결정 기록, 검증 결과를 보고 버튼을 직접 누른다.
+push와 PR 생성은 newai가 하지 않는다. 대시보드의 "릴리스" 화면에서 사람이 버튼으로 한다.
+
+1. 릴리스 목록에서 작업을 고른다. 커밋이 있는 저장소에서 끝난 작업만 나온다(파이프라인은 `newai/<작업ID>` 브랜치).
+2. "릴리스 검토 준비"를 누르면 품질·보안 리뷰와 PR 초안 정리가 돈다.
+3. 변경 내용(diff), 리뷰 지적, 검증 결과, 결정 기록을 본다. PR 제목·본문은 고칠 수 있다.
+4. 보안 높음 지적이 있으면 push가 잠겨 있다. 읽고 "확인했습니다"에 체크한 뒤 확인을 누른다.
+5. push → 확인 상자에서 실행. 그다음 PR 만들기 → 실행(GitHub CLI `gh` 로그인이 필요).
+
+## 5-1. 서버 검토
+
+데이터 폴더의 `servers.yaml`에 서버를 등록한다.
+
+```yaml
+servers:
+  - name: api
+    url: https://api.example.com/health
+    expect: { status: 200, contains: '"ok"', max_ms: 2000 }
+    log_command: ssh deploy@api.example.com 'tail -n 200 /var/log/app.log'
+    log_command_allowed: true
+    schedule: "*/30 * * * *"
+```
+
+대시보드 "서버" 화면이나 `harness servers check`로 바로 점검한다. 문제가 있으면 보고서에 원인 정리와 할 일이 남는다. 로그 명령은 `log_command_allowed: true`일 때만 실행된다.
 
 ## 6. 선택 기능
 

@@ -217,7 +217,75 @@ async function sendChat(text, kind = 'chat') {
   state.conv = r.conversation;
 }
 
+// ───── 릴리스 ─────
+async function releaseDetail(id) {
+  const d = await api('GET', `/api/release/${id}`);
+  const st = d.state || {};
+  const token = d.confirmToken;
+  const prepRunning = d.prep && !['done', 'needs_human', 'failed', 'cancelled'].includes(d.prep.status);
+  const findings = st.findings || [];
+  const locked = st.blocked && !st.acknowledgedAt;
+  const v = $('#view');
+  v.innerHTML = `
+    <div class="panel"><h2>릴리스: ${esc(d.job.request.split('\n')[0].slice(0, 80))}</h2>
+      <p class="muted">브랜치 <b class="mono">${esc(d.target.branch)}</b> · 기준 ${esc(d.target.base ? d.target.base.slice(0, 8) : '없음')} · 원격 ${esc(d.target.remote ?? '없음')} ${d.target.remoteUrl ? `(${esc(d.target.remoteUrl)})` : ''} · 커밋 ${d.info.ahead}개</p>
+      <p>${st.pushedAt ? `<span class="ok">push 완료</span> ${esc(new Date(st.pushedAt).toLocaleString('ko-KR'))}` : '<span class="muted">아직 push하지 않음</span>'} ${st.prUrl ? ` · PR <a href="${esc(st.prUrl)}" target="_blank" rel="noopener">${esc(st.prUrl)}</a>` : ''}</p>
+      <div class="row">
+        <button id="rel-prepare" class="ghost" ${prepRunning ? 'disabled' : ''}>${prepRunning ? '검토 준비 중…' : st.preparedAt ? '검토 다시 준비' : '릴리스 검토 준비(리뷰·정리)'}</button>
+        <button id="rel-push" class="danger" ${!st.preparedAt || locked || st.pushedAt ? 'disabled' : ''}>push</button>
+        <button id="rel-pr" ${!st.pushedAt || st.prUrl || !d.target.github ? 'disabled' : ''}>PR 만들기</button>
+      </div>
+      <div id="rel-confirm"></div>
+      ${locked ? `<div class="confirm-box" id="rel-locked"><b class="bad">보안 지적(높음)이 있어 push가 잠겨 있습니다.</b><p>아래 지적을 읽고 직접 확인했으면 체크하세요.</p><label><input type="checkbox" id="rel-ack-check"> 보안 지적을 확인했습니다</label> <button id="rel-ack" disabled>확인</button></div>` : ''}
+    </div>
+    <div class="panel"><h2>품질·보안 리뷰</h2>${st.preparedAt ? (findings.length ? findings.map((f) => `<div class="finding ${f.severity === '높음' ? 'high' : ''}">[${esc(f.severity)}/${esc(f.category)}] ${esc(f.location)}: ${esc(f.content)}</div>`).join('') : '<div class="ok">지적 없음</div>') : '<div class="muted">릴리스 검토 준비를 하면 채워집니다.</div>'}</div>
+    <div class="panel"><h2>릴리스 정리(PR 초안)</h2>${st.preparedAt ? `
+      <label class="muted">제목</label><input id="pr-title" type="text" style="width:100%" value="${esc(st.prTitle ?? '')}">
+      <label class="muted">본문</label><textarea id="pr-body" style="min-height:140px">${esc(st.prBody ?? '')}</textarea>
+      ${(st.humanItems || []).length ? `<h3>사람이 확인할 항목</h3>${st.humanItems.map((h) => `<div>- ${esc(h)}</div>`).join('')}` : ''}` : '<div class="muted">릴리스 검토 준비를 하면 채워집니다.</div>'}</div>
+    <div class="panel"><h2>검증 결과</h2>${d.verdicts.length ? d.verdicts.map((x) => `<div>${x.attempt}번째: <b class="${x.overall === 'pass' ? 'ok' : 'bad'}">${x.overall === 'pass' ? '통과' : '실패'}</b> ${x.criteria.map((c) => `${esc(c.name)}=${c.pass ? '통과' : '실패'}`).join(', ')}</div>`).join('') : '<div class="muted">기록 없음</div>'}</div>
+    <div class="panel"><h2>결정 기록</h2>${d.decisions.length ? d.decisions.map((x) => { const q = JSON.parse(x.question); const a = x.answer ? JSON.parse(x.answer) : null; return `<div>${esc(q.question.split('\n')[0])} → <b>${esc(a ? (a.label ?? a.text) : '-')}</b> <span class="muted">(${BY[x.resolved_by] ?? ''})</span></div>`; }).join('') : '<div class="muted">없음</div>'}</div>
+    <div class="panel"><h2>변경 내용</h2><pre class="mono">${esc(d.info.diffstat)}</pre>${d.info.uncommitted.length ? `<p class="bad">커밋하지 않은 변경 ${d.info.uncommitted.length}개(push에 들어가지 않음)</p>` : ''}<details><summary>diff 보기${d.info.truncated ? ' (길어서 일부만)' : ''}</summary><pre class="diff">${esc(d.info.diff)}</pre></details></div>`;
+  $('#rel-prepare').addEventListener('click', async () => { await api('POST', `/api/release/${id}/prepare`); releaseDetail(id); });
+  const ackCheck = $('#rel-ack-check');
+  if (ackCheck) {
+    ackCheck.addEventListener('change', () => { $('#rel-ack').disabled = !ackCheck.checked; });
+    $('#rel-ack').addEventListener('click', async () => { await api('POST', `/api/release/${id}/ack`, { confirmToken: token }); releaseDetail(id); });
+  }
+  const confirmBox = (title, detail, run) => {
+    $('#rel-confirm').innerHTML = `<div class="confirm-box"><b>${esc(title)}</b><p>${esc(detail)}</p><div class="row"><button class="danger" id="rel-go">실행</button><button class="ghost" id="rel-cancel">취소</button></div><div id="rel-out" class="mono"></div></div>`;
+    $('#rel-cancel').addEventListener('click', () => { $('#rel-confirm').innerHTML = ''; });
+    $('#rel-go').addEventListener('click', async () => {
+      $('#rel-go').disabled = true;
+      try { await run(); releaseDetail(id); } catch (e) { $('#rel-out').textContent = e.message; }
+    });
+  };
+  $('#rel-push').addEventListener('click', () => confirmBox(`원격 ${d.target.remote}에 ${d.target.branch} 브랜치를 push합니다.`, '되돌리기 어려운 일입니다. 변경 내용과 리뷰를 확인했으면 실행을 누르세요.', () => api('POST', `/api/release/${id}/push`, { confirmToken: token })));
+  $('#rel-pr').addEventListener('click', () => confirmBox(`${d.target.github ? `${d.target.github.owner}/${d.target.github.repo}` : ''}에 PR을 만듭니다.`, '위 제목과 본문으로 만듭니다.', () => api('POST', `/api/release/${id}/pr`, { confirmToken: token, title: $('#pr-title')?.value, body: $('#pr-body')?.value })));
+}
+
 const views = {
+  async release() {
+    const id = location.hash.split('/')[2];
+    if (id) return releaseDetail(id);
+    const rows = await api('GET', '/api/release');
+    $('#view').innerHTML = `<div class="panel"><h2>릴리스 대기</h2><p class="muted">push와 PR은 여기서 사람이 버튼으로 합니다. 에이전트는 push할 수 없습니다.</p>${rows.length ? `<table><thead><tr><th>요청</th><th>프로젝트</th><th>브랜치</th><th>커밋</th><th>상태</th></tr></thead><tbody>
+      ${rows.map((r) => `<tr class="click" data-rel="${r.id}"><td>${esc(r.request.slice(0, 70))}</td><td>${esc(r.project)}</td><td class="mono">${esc(r.branch)}</td><td>${r.ahead}</td><td>${r.prUrl ? 'PR 만듦' : r.pushed ? 'push 완료' : r.blocked ? '<span class="bad">보안 확인 필요</span>' : r.prepared ? '검토 준비됨' : '검토 전'}</td></tr>`).join('')}
+      </tbody></table>` : '<div class="empty">릴리스할 작업이 없습니다. 커밋이 있는 저장소에서 끝난 작업이 여기에 나옵니다.</div>'}</div>`;
+    document.querySelectorAll('tr[data-rel]').forEach((tr) => tr.addEventListener('click', () => { location.hash = `#/release/${tr.dataset.rel}`; }));
+  },
+  async servers() {
+    const d = await api('GET', '/api/servers');
+    $('#view').innerHTML = `<div class="panel"><h2>서버 검토</h2><p class="muted">데이터 폴더의 servers.yaml에 등록한 서버를 점검합니다. 문제가 있으면 원인을 정리해 보고서에 남깁니다.</p>
+      ${d.error ? `<p class="bad">${esc(d.error)}</p>` : ''}
+      <div class="row" style="margin-bottom:8px"><button id="srv-all">전체 지금 점검</button><button class="ghost" id="srv-reload">설정 다시 읽기</button></div>
+      ${d.servers.length ? `<table><thead><tr><th>서버</th><th>주소</th><th>마지막 결과</th><th>일정</th><th></th></tr></thead><tbody>
+      ${d.servers.map((s) => { const l = s.last; const okv = l && l.health.ok && !l.log.problems.length; return `<tr data-srv="${esc(s.name)}"><td>${esc(s.name)}</td><td class="mono">${esc(s.url)}</td><td>${l ? `<span class="${okv ? 'ok' : 'bad'}">${okv ? '정상' : '문제'}</span> ${esc([...l.health.problems, ...l.log.problems].join(', '))} <span class="muted">${esc(new Date(l.checkedAt).toLocaleString('ko-KR'))}</span>` : '<span class="muted">아직 없음</span>'}</td><td class="mono">${esc(s.schedule ?? '-')}</td><td><button class="ghost" data-act="check">점검</button></td></tr>`; }).join('')}
+      </tbody></table>` : '<div class="empty">등록된 서버가 없습니다.</div>'}</div>`;
+    $('#srv-all').addEventListener('click', async () => { const j = await api('POST', '/api/servers/check', {}); $('#srv-all').textContent = `점검 시작: ${j.id}`; });
+    $('#srv-reload').addEventListener('click', async () => { await api('POST', '/api/servers/reload'); views.servers(); });
+    document.querySelectorAll('tr[data-srv] button[data-act=check]').forEach((b) => b.addEventListener('click', async () => { await api('POST', '/api/servers/check', { name: b.closest('tr').dataset.srv }); b.textContent = '점검 중'; }));
+  },
   async chat() {
     if (!state.conv) {
       state.conv = await api('GET', '/api/conversations/latest') || await api('POST', '/api/conversations', {});
@@ -386,7 +454,8 @@ function connect() {
     }
     else if (msg.type === 'message.created') { if (state.view === 'chat' && msg.data.conversationId === state.conv?.id) addMsg(msg.data); }
     else if (msg.type === 'settings.changed') { state.settings = msg.data; renderSettings(); api('GET', '/api/decisions').then((ds) => { state.decisions = ds; renderDock(); }); }
-    else if (msg.type === 'job.updated') { if (state.view === 'jobs') views.jobs(); }
+    else if (msg.type === 'job.updated') { if (state.view === 'jobs') views.jobs(); if ((state.view === 'release' && !$('#rel-confirm')?.innerHTML) || state.view === 'servers') route(); }
+    else if (msg.type === 'release.updated') { if (state.view === 'release') route(); }
     else if (msg.type === 'server.restart_pending') { const b = $('#banner'); b.hidden = false; b.textContent = '코드가 바뀌었습니다. 실행 중인 작업이 끝나면 서버가 새 코드로 다시 시작합니다.'; }
   };
 }

@@ -146,7 +146,7 @@ servers:
     url: https://api.example.com/health
     expect: { status: 200, contains: '"ok"', max_ms: 2000 }
     log_command: ssh deploy@api.example.com 'tail -n 200 /var/log/app.log'
-    log_command_allowed: true      # 사용자가 등록한 명령이므로 대기 없이 실행 허용
+    log_command_allowed: true      # 기본 false. true여야 하네스가 이 명령을 실행한다(사용자가 등록·허용한 명령)
     schedule: "*/30 * * * *"
 ```
 
@@ -166,6 +166,7 @@ servers:
 | rules | id, scope(project/global), project_id, text, origin(auto/manual), status(active/proposed/disabled), created_at |
 | project_history | id, project_id, job_id, summary, pending_items, cancelled_unanswered |
 | schedules | id, cron, kind, payload, enabled, last_run_at |
+| jobs (v3) | kind에 `release` 추가, `meta`(JSON: release는 `targetJobId`, server-check는 `servers`) |
 | conversations (v2) | id, project_id, title, last_session_id(이어 쓸 구현 세션), created_at, updated_at |
 | messages (v2) | id, conversation_id, job_id, role(user/assistant/system/card), text, ts |
 | kv | key, value (서버 내부 상태, `flag.clarify`·`flag.careful`). 대기 시간 같은 전역 설정은 DB가 아니라 `config.yaml` 하나에 저장한다 |
@@ -203,6 +204,12 @@ servers:
 | POST | /api/hook | 브리지 훅 요청(카드가 풀릴 때까지 대기) |
 | GET·POST·DELETE | /api/schedules, /api/schedules/:id, POST /api/schedules/:id/run | 일정(cron) 목록·추가·삭제·지금 실행 |
 | POST | /api/server/stop | 서버 끝내기 |
+| GET | /api/release | 릴리스 대기 목록(앞선 커밋이 있는 끝난 작업) |
+| GET | /api/release/:작업ID | 대상(브랜치·기준·원격), 변경 내용(diff·커밋·파일), 릴리스 상태, 검증 판정, 결정 기록, 1회용 `confirmToken` |
+| POST | /api/release/:작업ID/prepare | 릴리스 검토 준비 작업(release) 등록 |
+| POST | /api/release/:작업ID/ack · /push · /pr | `{confirmToken}`(pr은 `title`, `body` 추가). 준비 전 push·보안 확인 전 push·push 전 PR은 409 |
+| GET | /api/servers | 등록 서버와 서버별 마지막 결과 |
+| POST | /api/servers/check · /api/servers/reload | `{name?}` 서버 검토 작업 등록 / servers.yaml 일정 다시 읽기 |
 
 ### WebSocket `/ws` 이벤트
 `message.created`(대화 메시지), `job.updated`, `job.log`(SDK 메시지 요약), `decision.created`, `decision.tick`(5초마다 남은 시간), `decision.resolved`, `settings.changed`, `server.restart_pending`.
@@ -298,6 +305,7 @@ AskUserQuestion의 여러 질문은 질문마다 카드를 하나씩 만든다. 
 | start / stop / status / doctor | 백그라운드 시작 / 중지 / 상태(코드 버전 경고 포함) / 환경 점검 | |
 | open [--print] | 대시보드를 브라우저로 열기(토큰 주소) | |
 | init | 데이터 폴더와 기본 설정 만들기(있는 파일은 그대로) | |
+| servers list / check [이름] [--analyze] | 등록 서버 목록 / 지금 점검(문제가 있으면 --analyze로 원인 정리) | 1 문제 있음 |
 | pipeline list / check [이름] | 파이프라인 목록, 파일 검사와 단계 요약 | 1 검사 실패 |
 | clean [--days 일] [--dry-run] [--yes] | 끝난 지 N일(기본 7) 넘은 작업의 worktree(브랜치는 남김)·확인용 임시 폴더·스크린샷 목록 → 확인 후 삭제. 데이터 폴더 밖은 지우지 않음 | |
 | run "요청" [--project 이름 / --workdir 폴더] [--model 모델] [--pipeline] | 요청 하나를 이 창에서 끝까지 실행(서버 없이). 결정 카드는 대기 시간 후 자동 선택. `--model`은 모든 역할을 그 모델로(설정 파일은 그대로) | 0 완료, 1 그 외 |
@@ -352,6 +360,9 @@ harness check-web http://127.0.0.1:5173 \
 | 웹 대화(⑤) | `npm run e2e:webchat`: 요청·카드 키보드·예약·명령·새로 고침 후 기록 | check-web | 5개 확인 통과 |
 | 파이프라인(⑥) | 단위: 파일 검사, 단계별 새 대화·모델, 기획 역할 쓰기 제한, 문서 확인, 검증 실패 수정, 최대 횟수, 커밋·worktree, 사용자 정의, 재시작, clean | 가짜 러너 | 10개 통과 |
 | 파이프라인 실제(⑥) | `npm run e2e:pipeline`: 커밋 있는 저장소 + 커밋 허용 | 실제 Claude(Haiku) | 6단계 완료, 문서 5개, 검증 통과, 작업 브랜치에 하네스 커밋, 원래 브랜치 그대로, 프로그램 동작 |
+| 릴리스·서버(⑦) | 단위: 토큰·GitHub 주소·PR 초안 읽기·servers.yaml·헬스 체크·로그 명령, API 전체 흐름(준비 전 push 거부, 보안 잠금, 확인, push, PR, 토큰 재사용 거부), 서버 검토 작업 | 가짜 러너·bare 원격·가짜 gh | 4개 통과 |
+| 릴리스 화면(⑦) | `npm run e2e:release`: 실제 클릭으로 준비 → 잠김 → 확인 → 확인 상자 취소 → push → PR, 서버 화면 점검 | check-web | 4개 통과 |
+| 릴리스·서버 실제(⑦) | `npm run e2e:release-real` | 실제 Claude(Haiku) | 리뷰어가 명령 주입 지적, 한국어 PR 초안, push 잠김 기록, 서버 원인 정리에 DB 연결 언급 |
 | 완료 기준 1(⑤) | `npm run e2e:first`: `newai`에 요청 하나만 넣고 손대지 않음 | 실제 Claude(Haiku) | 웹 화면 자동 선택, HTML 생성, 브라우저 확인, 독립 테스트 통과, 한국어 보고, 사람 답 0번, 커밋 없음 |
 | 역할 비교 | 같은 요청을 `single`과 `auto`로 실행 | 장시간 시나리오 안 | 비용·시간·검증 통과율 표 |
 | 장시간 | 1~2시간 무인: 파이프라인 + 후속 요청 + 일부러 낸 중단(서버 강제 종료, 네트워크 차단, 비용 한도, 가짜 사용량 한도) | 스크립트 | 모두 이어 감, 보고서에 "사람이 확인할 항목" |

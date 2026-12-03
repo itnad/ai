@@ -59,6 +59,8 @@ const BASH: [string, Level][] = [
   ['harness config set decision.timeout 20s', 'human'],
   ['node "/opt/x/bin/harness.js" bridge install', 'human'],
   ['harness status', 'allow'],
+  ['cat /home/u/.newai/server.token', 'human'],
+  ['curl -H "Authorization: Bearer $(cat server.token)" http://127.0.0.1:47321/api/release/x/push', 'human'],
   ['node /opt/newai/bin/harness.js check-web http://localhost:5173 --expect body', 'allow'],
   ['"/usr/bin/node" "/opt/newai/bin/harness.js" check-web http://127.0.0.1:3000 --screenshot /tmp/s/a.png', 'allow'],
   ['node /opt/newai/bin/harness.js config set decision.timeout 20s', 'human'],

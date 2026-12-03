@@ -142,9 +142,10 @@ test('검증 실패 → 구현 대화를 이어서 고침 → 새 대화로 다�
 
 test('검증이 최대 횟수까지 실패하면 사람 확인, 커밋하지 않음', async () => {
   const fix = doc('docs/implementation.md', '또 고침\n실행 방법: x', '고침');
-  const s = setup([...planned(), impl(), verify(FAIL), fix, verify(FAIL), fix, verify(FAIL)], { commit: true });
+  // 같은 실패 결과라도 다시 쓴 검증 문서는 인정해야 한다(내용이 같으면 수정 시각으로). 시험에서는 너무 빨라 시각이 같을 수 있어 번호를 붙인다.
+  const s = setup([...planned(), impl(), verify(FAIL), fix, verify(`${FAIL}\n(2회차)`), fix, verify(`${FAIL}\n(3회차)`)], { commit: true });
   const r = await drive(s);
-  assert.equal(r.status, 'needs_human');
+  assert.equal(r.status, 'needs_human', JSON.stringify(r.humanItems));
   assert.ok(r.humanItems.some((h) => h.startsWith('검증 실패(수정 2번 뒤)')), JSON.stringify(r.humanItems));
   assert.equal(r.stages.at(-1)?.status, 'skipped');
   assert.match(r.stages.at(-1)!.note, /검증 실패/);

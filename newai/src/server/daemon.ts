@@ -6,6 +6,9 @@ import { JobQueue } from '../queue/queue.ts';
 import { Scheduler } from '../queue/scheduler.ts';
 import { createRuntime, type Runtime, type RuntimeOptions } from '../runtime.ts';
 import { MessageLog } from './messages.ts';
+import { Cron } from 'croner';
+import { createJob } from '../queue/jobs.ts';
+import { loadServers } from '../servers/servers.ts';
 import { ensureToken } from './auth.ts';
 import { startServer, type NewaiServer } from './http.ts';
 import { spawnDetachedServer, VersionWatcher, writePortFile } from './lifecycle.ts';
@@ -44,6 +47,21 @@ export async function startDaemon(o: DaemonOptions = {}): Promise<Daemon> {
   const scheduler = new Scheduler({ db: rt.db, onJob: () => queue.tick() });
   let pending = false;
   let closed = false;
+  // servers.yaml의 schedule마다 서버 검토 작업을 큐에 넣는다.
+  let serverCrons: Cron[] = [];
+  const reloadServers = () => {
+    for (const c of serverCrons) c.stop();
+    serverCrons = [];
+    try {
+      for (const s of loadServers(rt.L.servers)) {
+        if (!s.schedule) continue;
+        serverCrons.push(new Cron(s.schedule, { protect: true }, () => {
+          createJob(rt.db, { projectId: null, request: `서버 검토(정기): ${s.name}`, kind: 'server-check', meta: { servers: [s.name] } });
+          queue.tick();
+        }));
+      }
+    } catch (e) { log(`servers.yaml을 읽지 못했습니다: ${(e as Error).message}`); }
+  };
 
   const daemon: Daemon = {
     rt, queue, scheduler, watcher, token, server: undefined as unknown as NewaiServer, messages: null,
@@ -53,6 +71,7 @@ export async function startDaemon(o: DaemonOptions = {}): Promise<Daemon> {
       closed = true;
       watcher.stop();
       scheduler.stop();
+      for (const c of serverCrons) c.stop();
       queue.close();
       rt.engine.shutdown();
       await daemon.server.close();
@@ -65,6 +84,7 @@ export async function startDaemon(o: DaemonOptions = {}): Promise<Daemon> {
     rt, queue, scheduler, watcher, token,
     status: () => ({ restartPending: pending }),
     messages: () => messages,
+    reloadServers,
     onStopRequest: () => { log('중지 요청을 받았습니다.'); void daemon.close().then(() => process.exit(0)); },
   }, { port: o.port ?? rt.config.server.port, host: rt.config.server.host });
 
@@ -100,6 +120,7 @@ export async function startDaemon(o: DaemonOptions = {}): Promise<Daemon> {
   const recovered = queue.start(o.queueIntervalMs ?? 1000);
   if (recovered.length) log(`중단됐던 작업 ${recovered.length}개를 이어 갑니다: ${recovered.join(', ')}`);
   scheduler.start();
+  reloadServers();
   watcher.start(o.versionIntervalMs ?? (Number(process.env.NEWAI_VERSION_INTERVAL_MS) || 10_000));
   log(`newai 서버 시작: http://127.0.0.1:${daemon.server.port} (코드 버전 ${watcher.bootVersion}, 데이터 ${rt.paths.home})`);
   fs.mkdirSync(path.dirname(rt.L.portFile), { recursive: true });
