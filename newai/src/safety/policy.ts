@@ -223,6 +223,13 @@ function stripQuotedArgs(cmd: string): string {
   return cmd.replace(/(>{1,2}\s*)?('[^']*'|"(?:[^"\\]|\\.)*")/g, (all, redir: string | undefined) => (redir ? all : ' '));
 }
 
+/** 같은 명령 안에서 정한 단순 변수(NAME=값, export NAME=값)를 $NAME, ${NAME} 자리에 펼친다. 모르는 변수는 그대로 둔다. */
+export function expandVars(target: string, cmd: string): string {
+  const vars = new Map<string, string>();
+  for (const m of cmd.matchAll(/(?:^|[;&|\s(])(?:export\s+)?([A-Za-z_]\w*)=("[^"]*"|'[^']*'|[^\s;&|()]+)/g)) vars.set(m[1], m[2].replace(/^['"]|['"]$/g, ''));
+  return target.replace(/\$\{([A-Za-z_]\w*)\}|\$([A-Za-z_]\w*)/g, (all, a: string | undefined, b: string | undefined) => vars.get((a ?? b)!) ?? all);
+}
+
 export function writeTargets(cmd: string): string[] {
   const out: string[] = [];
   const unq = (s: string) => s.replace(/^['"]|['"]$/g, '');
@@ -232,7 +239,7 @@ export function writeTargets(cmd: string): string[] {
   for (const m of bare.matchAll(new RegExp(String.raw`(?:^|[^<>&\d=-])>{1,2}\|?\s*` + target, 'g'))) out.push(unq(m[1]));
   // tee 대상은 따옴표로 묶여도 파일이므로 원래 명령에서 찾는다.
   for (const m of cmd.matchAll(new RegExp(String.raw`\btee\s+((?:-\S+\s+)*)` + target, 'g'))) out.push(unq(m[2]));
-  return out.filter((t) => t && !t.startsWith('&') && !t.startsWith('-') && !NULL_DEVICES.has(t.toLowerCase()));
+  return out.map((t) => expandVars(t, cmd)).filter((t) => t && !t.startsWith('&') && !t.startsWith('-') && !NULL_DEVICES.has(t.toLowerCase()));
 }
 
 export function policyPath(home: string): string {

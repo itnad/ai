@@ -80,6 +80,7 @@ export async function createRuntime(o: RuntimeOptions = {}): Promise<Runtime> {
     checkWebCmd: `"${process.execPath}" "${path.join(paths.installDir, 'bin', 'harness.js')}" check-web`,
     envSummary,
     onEvent: o.onEvent,
+    modelOverride: o.modelOverride,
   });
   return { paths, L, config, roles, policy, db, engine, runner, envSummary };
 }

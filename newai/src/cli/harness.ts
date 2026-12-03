@@ -31,7 +31,7 @@ const HELP = `사용법: harness <명령> [옵션]
   policy check --option "<선택지 문구>"
   config get <키>                예: config get decision.timeout
   config set <키> <값>           예: config set decision.timeout 5m
-  run "<요청>" [--project <이름> | --workdir <폴더>] [--model <모델>]
+  run "<요청>" [--project <이름> | --workdir <폴더>] [--model <모델>] [--pipeline]
                                  요청 하나를 이 창에서 끝까지 실행(서버 없이). 결정 카드는 대기 시간 후 자동 선택
   serve [--port <번호>]          서버를 이 창에서 실행(끝내려면 Ctrl+C)
   start                          서버를 백그라운드로 실행(이미 있으면 그대로)
@@ -40,6 +40,8 @@ const HELP = `사용법: harness <명령> [옵션]
   open [--print]                 대시보드를 브라우저로 열기(--print는 주소만 출력)
   check-web <주소> [동작...]     실제 브라우저로 웹 화면 확인(자세히: harness check-web --help)
   keytest                        누른 키의 바이트와 해석 결과 보기(화살표 문제 진단)
+  pipeline list | check [이름]   파이프라인 목록, 파일 검사
+  clean [--days <일>] [--yes]    끝난 작업의 worktree·임시 파일·오래된 스크린샷 정리(목록 확인 후 삭제)
   help                           이 도움말
 
 공통 옵션
@@ -183,7 +185,7 @@ async function run(a: Args): Promise<number> {
     const name = typeof a.opts.project === 'string' ? a.opts.project : `p-${new Date().toISOString().slice(0, 10)}`;
     project = getProject(rt.db, name) ?? createProject(rt.db, rt.L.projects, name);
   }
-  const job = createJob(rt.db, { projectId: project.id, request });
+  const job = createJob(rt.db, { projectId: project.id, request, kind: a.opts.pipeline ? 'pipeline' : 'chat' });
   out(`작업 ${job.id} 시작 (프로젝트 ${project.name}: ${project.path})`);
   const r = await rt.runner.run(job.id);
   out('');
@@ -291,6 +293,41 @@ export async function main(argv: string[]): Promise<number> {
       case 'stop': return await stopServer(a);
       case 'status': return await status(a);
       case 'open': return await openDashboard(a);
+      case 'pipeline': {
+        const p = paths(a);
+        ensureHome(p);
+        const L = layout(p.home);
+        const { listPipelines, loadPipeline, stageRole, stageTitle } = await import('../pipeline/pipeline.ts');
+        const { loadRoles } = await import('../runner/roles.ts');
+        const roles = loadRoles(L.roles);
+        if (sub === 'list' || !sub) { for (const n of listPipelines(L.pipelinesDir)) out(n); return 0; }
+        if (sub === 'check') {
+          const name = a._[2] ?? 'default';
+          const pl = loadPipeline(L.pipelinesDir, name, roles);
+          out(`${pl.name}: 문제 없음${pl.description ? ` (${pl.description})` : ''}`);
+          pl.stages.forEach((s, i) => out(`  ${i + 1}. ${stageTitle(s)}(${s.id}) ${s.action ? '하네스가 직접' : `역할 ${stageRole(s)}`}${s.model ? `, 모델 ${s.model}` : ''}${s.output ? ` → ${s.output}` : ''}${s.verdict ? `, 실패 시 ${s.verdict.fix_stage}에서 고침(최대 ${s.verdict.max_retries}번)` : ''}`));
+          return 0;
+        }
+        break;
+      }
+      case 'clean': {
+        const p = paths(a);
+        ensureHome(p);
+        const L = layout(p.home);
+        const { findCleanable, removeItems, confirm } = await import('./clean.ts');
+        const db = openDb(L.db);
+        const days = typeof a.opts.days === 'string' ? Number(a.opts.days) : 7;
+        const items = findCleanable(db, L, { days });
+        db.close();
+        if (!items.length) { out('정리할 것이 없습니다.'); return 0; }
+        out(`정리 대상 ${items.length}개(끝난 지 ${days}일 넘은 것):`);
+        for (const it of items) out(`  - [${it.kind}] ${it.path} · ${it.reason}`);
+        if (a.opts['dry-run']) return 0;
+        if (!a.opts.yes && !(await confirm('위 항목을 지울까요?'))) { out('지우지 않았습니다. (스크립트에서는 --yes, 목록만 보려면 --dry-run)'); return 0; }
+        const r = removeItems(items, L);
+        out(`지웠습니다: ${r.removed}개${r.failed.length ? `, 실패 ${r.failed.length}개: ${r.failed.join(' / ')}` : ''}`);
+        return r.failed.length ? 1 : 0;
+      }
       case 'keytest': { const { keytest } = await import('../tui/keytest.ts'); return await keytest(); }
       case undefined: case 'help': case '--help': out(HELP); return 0;
     }

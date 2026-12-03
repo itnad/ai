@@ -200,3 +200,13 @@ test('정책: 임시 폴더 쓰기는 작업 폴더 밖이어도 대기 없이 �
   assert.equal(policy.classifyWrite('/tmp/other/a.js', '/work/p', ['/tmp/s']).level, 'wait');
   assert.equal(policy.classifyBashIn('echo x > /tmp/s/out.txt', '/work/p', ['/tmp/s']).level, 'allow');
 });
+
+test('같은 명령 안에서 정한 변수를 펼쳐 쓰기 대상을 판정한다', async () => {
+  const { readOnlyGuard } = await import('../../src/safety/role-guard.ts');
+  const w = ['/home/u/.newai/reports/j1/scratch'];
+  const call = (command: string) => readOnlyGuard({ toolName: 'Bash', input: { command }, workdir: '/work/p', writable: w });
+  assert.equal(call('S=/home/u/.newai/reports/j1/scratch; node app.js > $S/out.txt'), null);
+  assert.equal(call('export S="/home/u/.newai/reports/j1/scratch" && rm -f ${S}/a.txt'), null);
+  assert.equal(call('node app.js > $UNKNOWN/out.txt')?.level, 'deny', '모르는 변수는 막음');
+  assert.equal(call('S=/work/p; echo x > $S/hack.js')?.level, 'deny', '펼친 경로가 임시 폴더 밖이면 막음');
+});

@@ -1,7 +1,7 @@
 // 읽기 전용 역할(테스트, 리뷰어, 릴리스 정리) 제한. 정책보다 먼저 적용한다.
 // 하네스가 만든 임시 폴더(writable) 안의 쓰기는 허용한다(확인용 스크립트 등).
 import { isInside } from '../core/normPath.ts';
-import { writeTargets, type Verdict } from './policy.ts';
+import { expandVars, writeTargets, type Verdict } from './policy.ts';
 import type { ToolCall } from './tool-classify.ts';
 
 const WRITE_TOOLS: Record<string, string> = { Write: 'file_path', Edit: 'file_path', MultiEdit: 'file_path', NotebookEdit: 'notebook_path' };
@@ -40,7 +40,7 @@ export function readOnlyGuard(call: ToolCall): Verdict | null {
     for (const seg of cmd.split(/&&|\|\||;|\||\n/)) {
       const words = seg.trim().split(/\s+/).filter(Boolean);
       if (!words.length || !FILE_CMD.test(words[0])) continue;
-      const args = words.slice(1).filter((w) => !w.startsWith('-')).map((w) => w.replace(/^['"]|['"]$/g, ''));
+      const args = words.slice(1).filter((w) => !w.startsWith('-')).map((w) => expandVars(w.replace(/^['"]|['"]$/g, ''), cmd));
       if (!args.length || args.some((a) => !inWritable(a, call))) return deny(`읽기 전용 역할이라 ${words[0]} 명령은 임시 폴더 안에서만 쓸 수 있습니다`);
     }
   }

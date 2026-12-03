@@ -1,0 +1,10 @@
+# 짧은 파이프라인 예시: 명세 → 구현 → 검증. (/p 대신 파이프라인을 고르는 기능이 생기면 이름으로 씀)
+name: quick
+description: 명세 → 구현 → 검증
+stages:
+  - { id: spec, output: docs/spec.md }
+  - { id: implement, input: [docs/spec.md], output: docs/implementation.md }
+  - id: verify
+    input: [docs/spec.md, docs/implementation.md]
+    output: docs/verification.md
+    verdict: { fix_stage: implement, max_retries: 1 }

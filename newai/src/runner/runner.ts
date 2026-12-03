@@ -24,6 +24,9 @@ import { commitGuard, readOnlyGuard } from '../safety/role-guard.ts';
 import type { Verdict } from '../safety/policy.ts';
 import type { ToolCall } from '../safety/tool-classify.ts';
 import { collectChanges, headCommit } from './changes.ts';
+import { createHash } from 'node:crypto';
+import { fixPrompt, loadPipeline, missingDocPrompt, stagePrompt, stageRole, stageTitle, type StageDef } from '../pipeline/pipeline.ts';
+import { harnessCommit, prepareWorktree, type Worktree } from '../queue/worktree.ts';
 import { completionCheck, detectTailQuestion, extractPending, parseFindings, parseVerdicts, sensitiveReasons, type Finding, type Verdicts } from './checks.ts';
 import { costByRole, recordCost, spentSince } from './cost.ts';
 import type { SessionDriver, TurnResult } from './driver.ts';
@@ -49,6 +52,8 @@ export interface RunnerDeps {
   envSummary?: string;
   /** 에이전트에게 알려 줄 check-web 명령 */
   checkWebCmd?: string;
+  /** 시험용: 단계별 모델 지정까지 덮어쓰는 모델(설정 파일은 그대로) */
+  modelOverride?: string;
   clock?: Clock;
   onEvent?: (e: RunnerEvent) => void;
 }
@@ -73,12 +78,16 @@ export interface JobReport {
   humanItems: string[];
   autoDecisions: string[];
   reportPath: string;
+  /** 파이프라인 단계 결과 */
+  stages: { id: string; title: string; role: string; status: 'done' | 'skipped' | 'failed'; note: string }[];
+  worktree: { dir: string; branch: string } | null;
+  commit: string | null;
 }
 
 class NeedsHuman extends Error {}
 class Cancelled extends Error {}
 
-interface Phase { role: RoleName; sessionId: string | null; toolUses: string[]; deferred: Card[] }
+interface Phase { role: RoleName; sessionId: string | null; toolUses: string[]; deferred: Card[]; model?: string; writable?: string[]; stage?: string; extraTools?: string[]; noCommit?: boolean }
 
 interface RunCtx {
   jobId: string;
@@ -92,9 +101,23 @@ interface RunCtx {
   baseHead: string | null;
   reportDir: string;
   conversationId: string | null;
+  worktree: Worktree | null;
 }
 
 const phase = (role: RoleName, sessionId: string | null = null): Phase => ({ role, sessionId, toolUses: [], deferred: [] });
+
+function fileHash(f: string): string | null {
+  try { return createHash('sha256').update(fs.readFileSync(f)).digest('hex'); } catch { return null; }
+}
+/** 문서가 비어 있지 않고, 내용이 바뀌었거나 이 단계가 시작된 뒤 다시 쓰였는지(같은 결과로 다시 쓴 검증 문서도 인정) */
+function docUpdated(f: string, before: string | null, startedAt: number): boolean {
+  const now = fileHash(f);
+  if (!now) return false;
+  let st: fs.Stats;
+  try { st = fs.statSync(f); } catch { return false; }
+  if (st.size < 20) return false;
+  return now !== before || st.mtimeMs >= startedAt - 5;
+}
 const startOfToday = (now: number) => { const d = new Date(now); d.setHours(0, 0, 0, 0); return d; };
 
 export class Runner {
@@ -133,11 +156,13 @@ export class Runner {
       jobId, status: 'running', size: 'medium', sizeReason: '', language, implementerReport: '', completionMissing: [], followups: 0, tailQuestions: 0,
       tests: [], debugRuns: 0, review: { ran: false, reasons: [], findings: [], fixed: false }, interruptions: [], costUsd: 0, costByRole: {},
       pendingItems: null, humanItems: [], autoDecisions: [], reportPath: path.join(reportDir, 'report.md'),
+      stages: [], worktree: null, commit: null,
     };
     const ctx: RunCtx = {
       jobId, request: job.request, project, workdir, language, report, reportDir, baseHead: headCommit(workdir),
       impl: phase('implementer', opts.recovering ? job.sessionId : null),
       conversationId: job.conversationId,
+      worktree: null,
       pctx: {
         language, rules: activeRules(db, project.id), cancelled: cancelledUnanswered(db, project.id),
         history: recentHistory(db, project.id, config.projects.history_items), env: this.d.envSummary ?? '', scratch, checkWeb: this.d.checkWebCmd, commitEnabled: project.commitEnabled,
@@ -147,7 +172,21 @@ export class Runner {
 
     try {
       const routing = config.roles.routing;
-      const sized = routing === 'single' ? { size: 'small' as Size, reason: '역할 분담 끔(single)' }
+      const pipelineJob = job.kind === 'pipeline';
+      if (pipelineJob) {
+        // 커밋이 있는 저장소는 작업별 worktree에서(재시작이면 기록된 것을 다시 씀)
+        const wt = prepareWorktree(project.path, layout(this.d.paths.home).worktrees, project.name, jobId);
+        if (wt) {
+          ctx.worktree = wt;
+          ctx.workdir = wt.dir;
+          ctx.baseHead = wt.base;
+          report.worktree = { dir: wt.dir, branch: wt.branch };
+          logEvent(db, jobId, 'worktree', wt);
+          this.emit({ jobId, type: 'phase', text: `작업용 worktree: ${wt.dir} (브랜치 ${wt.branch})` });
+        }
+      }
+      const sized = pipelineJob ? { size: 'large' as Size, reason: '파이프라인(/p)' }
+        : routing === 'single' ? { size: 'small' as Size, reason: '역할 분담 끔(single)' }
         : routing === 'full' ? { size: 'large' as Size, reason: '항상 전체 구성(full)' }
         : await this.d.sizer.size({ request: job.request, kind: job.kind, projectFiles: countProjectFiles(workdir) });
       report.size = sized.size;
@@ -162,12 +201,17 @@ export class Runner {
         ctx.impl.sessionId = conv.lastSessionId;
         logEvent(db, jobId, 'continue', { sessionId: conv.lastSessionId });
         this.emit({ jobId, type: 'phase', role: 'implementer', text: '앞 대화를 이어서 진행' });
-      } else if (!opts.recovering && job.kind === 'chat' && getFlag(db, 'clarify') && countProjectFiles(workdir) === 0) {
+      } else if (!opts.recovering && (job.kind === 'chat' || job.kind === 'pipeline') && getFlag(db, 'clarify') && countProjectFiles(ctx.workdir) === 0) {
         first = await this.clarify(ctx, job.request);
       }
       if (opts.recovering) {
-        first = ctx.impl.sessionId ? P.resumePrompt('restart') : job.request;
+        first = ctx.impl.sessionId && !pipelineJob ? P.resumePrompt('restart') : (pipelineJob ? this.clarifiedRequest(jobId, job.request) : job.request);
         await this.interruption(ctx, 'restart', { outcome: 'error', errors: ['서버 재시작'], text: '', totalCostUsd: 0, toolUses: [], sessionId: ctx.impl.sessionId });
+      }
+      if (pipelineJob) {
+        const ok = await this.runPipeline(ctx, first, !!opts.recovering);
+        report.status = ok && report.completionMissing.length === 0 ? 'done' : 'needs_human';
+        return this.done(ctx);
       }
       this.emit({ jobId, type: 'phase', role: 'implementer', text: '구현 시작' });
       let r = await this.turn(ctx, ctx.impl, first);
@@ -188,8 +232,146 @@ export class Runner {
       this.aborts.delete(jobId);
       this.cancelled.delete(jobId);
     }
+    return this.done(ctx);
+  }
+
+  private done(ctx: RunCtx): JobReport {
     this.finalize(ctx);
-    return report;
+    return ctx.report;
+  }
+
+  /** 재시작 때 앞서 정한 시작 전 질문 답을 다시 붙인다. */
+  private clarifiedRequest(jobId: string, request: string): string {
+    const r = this.d.db.prepare("SELECT payload FROM events WHERE job_id = ? AND type = 'clarify' ORDER BY id DESC LIMIT 1").get(jobId) as { payload: string } | undefined;
+    return r ? `[결과물 사용 방식: ${JSON.parse(r.payload).answer}]\n${request}` : request;
+  }
+
+  // ───── 파이프라인(F5) ─────
+  private async runPipeline(ctx: RunCtx, request: string, recovering: boolean): Promise<boolean> {
+    const { db, roles } = this.d;
+    const pl = loadPipeline(layout(this.d.paths.home).pipelinesDir, 'default', roles);
+    const stages = pl.stages;
+    const doneIds = new Set(recovering ? (db.prepare("SELECT payload FROM events WHERE job_id = ? AND type = 'stage_done'").all(ctx.jobId) as { payload: string }[]).map((r) => JSON.parse(r.payload).id as string) : []);
+    const sessions = new Map<string, Phase>();
+    if (recovering) {
+      for (const r of db.prepare("SELECT payload FROM events WHERE job_id = ? AND type = 'stage_session' ORDER BY id").all(ctx.jobId) as { payload: string }[]) {
+        const p = JSON.parse(r.payload) as { id: string; role: RoleName; sessionId: string };
+        sessions.set(p.id, { ...phase(p.role, p.sessionId), stage: p.id });
+      }
+    }
+    let verifyFailed = false;
+    let verifyStage: StageDef | null = null;
+    for (let i = 0; i < stages.length; i++) {
+      const st = stages[i];
+      const title = stageTitle(st);
+      if (doneIds.has(st.id)) { ctx.report.stages.push({ id: st.id, title, role: st.action ? '하네스' : stageRole(st), status: 'done', note: '재시작 전에 끝남' }); continue; }
+      db.prepare('UPDATE jobs SET pipeline_stage = ? WHERE id = ?').run(st.id, ctx.jobId);
+      this.emit({ jobId: ctx.jobId, type: 'phase', role: st.action ? undefined : stageRole(st), text: `파이프라인 ${i + 1}/${stages.length} 단계: ${title}` });
+      if (st.action === 'git-commit') { this.commitStage(ctx, st, verifyFailed); continue; }
+      const resumed = sessions.get(st.id);
+      const ph = this.stagePhase(ctx, st, resumed?.sessionId ?? null);
+      sessions.set(st.id, ph);
+      if (ph.role === 'implementer') ctx.impl = ph;
+      const prompt = resumed?.sessionId ? P.resumePrompt('restart') : stagePrompt(st, { request, stageNo: i + 1, total: stages.length });
+      let r = await this.stageTurn(ctx, ph, st, prompt);
+      if (ph.role === 'implementer') { r = await this.finishLoop(ctx, r); ctx.report.implementerReport = r.text; fs.writeFileSync(path.join(ctx.reportDir, 'implementer.md'), r.text); }
+      if (st.verdict) {
+        verifyStage = st;
+        verifyFailed = !(await this.verifyLoop(ctx, st, stages, sessions, request, i));
+      }
+      ctx.report.stages.push({ id: st.id, title, role: ph.role, status: st.verdict && verifyFailed ? 'failed' : 'done', note: st.output ? `${st.output} 작성` : '' });
+      logEvent(db, ctx.jobId, 'stage_done', { id: st.id });
+    }
+    // 민감한 변경이면 리뷰. 지적을 고쳤으면 검증 단계를 한 번 더.
+    if (!verifyFailed) {
+      const fixedBefore = ctx.report.review.fixed;
+      await this.reviewPhase(ctx, false);
+      if (ctx.report.review.fixed && !fixedBefore && verifyStage) {
+        const v = await this.runVerifyStage(ctx, verifyStage, request, stages.indexOf(verifyStage) + 1, stages.length);
+        if (v.overall !== 'pass') { verifyFailed = true; ctx.report.humanItems.push('리뷰 지적을 고친 뒤 다시 한 검증이 실패했습니다.'); }
+      }
+    }
+    db.prepare('UPDATE jobs SET pipeline_stage = NULL WHERE id = ?').run(ctx.jobId);
+    return !verifyFailed;
+  }
+
+  private stagePhase(ctx: RunCtx, st: StageDef, sessionId: string | null): Phase {
+    const ph = phase(stageRole(st), sessionId);
+    ph.stage = st.id;
+    ph.model = st.model;
+    ph.writable = st.output ? [path.join(ctx.workdir, st.output)] : [];
+    // 읽기 전용 역할도 결과 문서는 써야 하므로 쓰기 도구를 준다(쓸 수 있는 곳은 writable로 제한).
+    if (st.output) ph.extraTools = ['Write', 'Edit'];
+    // 파이프라인에서 커밋은 하네스의 마지막 단계가 한다.
+    ph.noCommit = true;
+    return ph;
+  }
+
+  /** 단계 실행 + 결과 문서가 새로 쓰였는지 확인(안 쓰였으면 같은 대화로 한 번 더) */
+  private async stageTurn(ctx: RunCtx, ph: Phase, st: StageDef, prompt: string): Promise<TurnResult> {
+    const out = st.output ? path.join(ctx.workdir, st.output) : null;
+    const before = out ? fileHash(out) : null;
+    const startedAt = Date.now();
+    let r = await this.turn(ctx, ph, prompt);
+    if (ph.sessionId) logEvent(this.d.db, ctx.jobId, 'stage_session', { id: st.id, role: ph.role, sessionId: ph.sessionId });
+    if (out && !docUpdated(out, before, startedAt)) {
+      this.emit({ jobId: ctx.jobId, type: 'check', role: ph.role, text: `${st.output}가 새로 쓰이지 않아 다시 요청` });
+      r = await this.turn(ctx, ph, missingDocPrompt(st.output!));
+      if (!docUpdated(out, before, startedAt)) throw new NeedsHuman(`${stageTitle(st)} 단계의 결과 문서(${st.output})가 새로 쓰이지 않았습니다.`);
+    }
+    if (out) fs.copyFileSync(out, path.join(ctx.reportDir, `${st.id}.md`));
+    return r;
+  }
+
+  private async runVerifyStage(ctx: RunCtx, st: StageDef, request: string, stageNo: number, total: number): Promise<Verdicts> {
+    const ph = this.stagePhase(ctx, st, null);
+    await this.stageTurn(ctx, ph, st, stagePrompt(st, { request, stageNo, total }));
+    const v = parseVerdicts(fs.readFileSync(path.join(ctx.workdir, st.output!), 'utf8'));
+    const attempt = ctx.report.tests.length + 1;
+    ctx.report.tests.push({ attempt, overall: v.overall, criteria: v.criteria });
+    logEvent(this.d.db, ctx.jobId, 'verdict', { attempt, ...v });
+    this.emit({ jobId: ctx.jobId, type: 'verdict', role: ph.role, text: `판정: ${v.overall === 'pass' ? '통과' : v.overall === 'fail' ? '실패' : '판정 없음'} (${v.criteria.map((c) => `${c.name}=${c.pass ? '통과' : '실패'}`).join(', ')})` });
+    return v.overall === 'none' ? { ...v, overall: 'fail' } : v;
+  }
+
+  /** 검증 문서의 판정을 하네스가 직접 읽는다. 실패면 고치는 단계 → 다시 검증(최대 max_retries번). */
+  private async verifyLoop(ctx: RunCtx, st: StageDef, stages: StageDef[], sessions: Map<string, Phase>, request: string, index: number): Promise<boolean> {
+    const total = stages.length;
+    const read = () => { const v = parseVerdicts(fs.readFileSync(path.join(ctx.workdir, st.output!), 'utf8')); return v.overall === 'none' ? { ...v, overall: 'fail' as const } : v; };
+    let v = read();
+    const first = ctx.report.tests.length + 1;
+    ctx.report.tests.push({ attempt: first, overall: v.overall, criteria: v.criteria });
+    logEvent(this.d.db, ctx.jobId, 'verdict', { attempt: first, ...v });
+    this.emit({ jobId: ctx.jobId, type: 'verdict', role: stageRole(st), text: `판정: ${v.overall === 'pass' ? '통과' : '실패'} (${v.criteria.map((c) => `${c.name}=${c.pass ? '통과' : '실패'}`).join(', ')})` });
+    const fixId = st.verdict!.fix_stage;
+    const fixSt = stages.find((s) => s.id === fixId)!;
+    for (let attempt = 0; v.overall !== 'pass'; attempt++) {
+      if (attempt >= st.verdict!.max_retries) {
+        ctx.report.humanItems.push(`검증 실패(수정 ${attempt}번 뒤): ${v.criteria.filter((c) => !c.pass).map((c) => c.name).join(', ') || '판정 없음'}`);
+        return false;
+      }
+      const fixPh = sessions.get(fixId) ?? this.stagePhase(ctx, fixSt, null);
+      sessions.set(fixId, fixPh);
+      this.emit({ jobId: ctx.jobId, type: 'phase', role: fixPh.role, text: `검증 실패 → ${stageTitle(fixSt)} 단계에서 고침(${attempt + 1}/${st.verdict!.max_retries})` });
+      const doc = fs.readFileSync(path.join(ctx.workdir, st.output!), 'utf8');
+      const fr = await this.turn(ctx, fixPh, fixPrompt(fixSt, doc, v.criteria.filter((c) => !c.pass).map((c) => c.name)));
+      ctx.report.debugRuns++;
+      if (fixPh.role === 'implementer') { ctx.impl = fixPh; ctx.report.implementerReport += `\n\n## 검증 실패 수정 ${attempt + 1}\n${fr.text}`; }
+      v = await this.runVerifyStage(ctx, st, request, index + 1, total);
+    }
+    return true;
+  }
+
+  private commitStage(ctx: RunCtx, st: StageDef, verifyFailed: boolean): void {
+    const title = stageTitle(st);
+    const skip = (note: string) => { ctx.report.stages.push({ id: st.id, title, role: '하네스', status: 'skipped', note }); logEvent(this.d.db, ctx.jobId, 'stage_done', { id: st.id }); };
+    if (st.when === 'commit_enabled' && !ctx.project.commitEnabled) return skip('이 프로젝트는 커밋하지 않음(/commit on 으로 허용)');
+    if (verifyFailed) return skip('검증 실패라 커밋하지 않음');
+    const c = harnessCommit(ctx.workdir, `newai: ${ctx.request.split('\n')[0].slice(0, 72)}\n\n작업 ${ctx.jobId}`);
+    ctx.report.stages.push({ id: st.id, title, role: '하네스', status: c.ok ? 'done' : 'failed', note: c.note });
+    if (c.hash) ctx.report.commit = c.hash;
+    if (!c.ok) ctx.report.humanItems.push(c.note);
+    logEvent(this.d.db, ctx.jobId, 'stage_done', { id: st.id });
   }
 
   /** 시작 전 핵심 질문(F4.1): 새 프로젝트면 결과물을 어떻게 쓸지 묻는다. 사람이 쓰는 프로그램이면 웹 화면이 1순위. */
@@ -220,12 +402,12 @@ export class Runner {
   private async turn(ctx: RunCtx, ph: Phase, prompt: string): Promise<TurnResult> {
     const { db, config, roles, policy, engine } = this.d;
     const def = roles.roles[ph.role];
-    const model = def.model ?? config.runner.model;
+    const model = this.d.modelOverride ?? ph.model ?? def.model ?? config.runner.model;
     // 역할 제한(읽기 전용)과 프로젝트 커밋 설정(기본 안 함)을 정책보다 먼저 적용한다.
-    const commitOff = !ctx.project.commitEnabled;
+    const commitOff = !ctx.project.commitEnabled || !!ph.noCommit;
     const extraCheck = (call: ToolCall): Verdict | null =>
       (def.read_only ? readOnlyGuard(call) : null) ?? (commitOff ? commitGuard(call) : null);
-    const writable = ctx.pctx.scratch ? [ctx.pctx.scratch] : [];
+    const writable = [...(ctx.pctx.scratch ? [ctx.pctx.scratch] : []), ...(def.write_dirs ?? []).map((d) => path.join(ctx.workdir, d)), ...(ph.writable ?? [])];
     let p = prompt;
     for (;;) {
       if (this.cancelled.has(ctx.jobId)) throw new Cancelled();
@@ -238,7 +420,8 @@ export class Runner {
       try {
         r = await this.d.driver.run({
           role: ph.role, prompt: p, resume: ph.sessionId, cwd: ctx.workdir, model,
-          systemAppend: P.systemAppend(ph.role, ctx.pctx), tools: def.tools, maxTurns: def.max_turns,
+          systemAppend: P.systemAppend(ph.role, ph.noCommit ? { ...ctx.pctx, commitEnabled: false } : ctx.pctx),
+          tools: def.tools && ph.extraTools ? [...new Set([...def.tools, ...ph.extraTools])] : def.tools, maxTurns: def.max_turns,
           agents: ph.role === 'implementer' || ph.role === 'debugger' ? this.agents() : undefined,
           maxBudgetUsd: config.runner.budget_per_run_usd,
           canUseTool: makeCanUseTool({
@@ -482,6 +665,8 @@ export function renderReport(ctx: { request: string; project: Project }, r: JobR
     `- 비용: $${r.costUsd.toFixed(4)} (${Object.entries(r.costByRole).map(([k, v]) => `${ROLE_KO[k as RoleName] ?? k} $${v.toFixed(4)}`).join(', ') || '기록 없음'})`,
     '', '## 요청', ctx.request,
     '', '## 사람이 확인할 항목', ...(r.humanItems.length ? r.humanItems.map((h) => `- ${h}`) : ['- 없음']),
+    ...(r.stages.length ? ['', '## 파이프라인 단계', ...r.stages.map((s) => `- ${s.title}(${s.id}, ${ROLE_KO[s.role as RoleName] ?? s.role}): ${s.status === 'done' ? '완료' : s.status === 'skipped' ? '건너뜀' : '실패'}${s.note ? ` · ${s.note}` : ''}`)] : []),
+    ...(r.worktree ? ['', '## 작업 브랜치', `- worktree: ${r.worktree.dir}`, `- 브랜치: ${r.worktree.branch}${r.commit ? ` (커밋 ${r.commit})` : ''}`, '- push와 PR은 대시보드 릴리스 화면에서 사람이 합니다.'] : r.commit ? ['', '## 커밋', `- ${r.commit} (push는 하지 않음)`] : []),
     '', '## 독립 테스트',
     ...(r.tests.length ? r.tests.map((t) => `- ${t.attempt}번째: ${t.overall === 'pass' ? '통과' : t.overall === 'fail' ? '실패' : '판정 없음'} (${t.criteria.map((c) => `${c.name}=${c.pass ? '통과' : '실패'}`).join('; ')})`) : ['- 실행하지 않음']),
     `- 디버거 투입: ${r.debugRuns}번`,

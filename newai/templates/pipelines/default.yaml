@@ -1,5 +1,11 @@
-# 기본 개발 파이프라인. 단계를 추가·삭제하거나 단계별 모델을 바꿀 수 있다.
+# 기본 개발 파이프라인(/p 요청). 단계마다 새 대화로 진행하고, 앞 단계 문서로만 넘긴다.
+# 단계를 추가·삭제하거나 단계별 모델(model)·역할(role)을 바꿀 수 있다.
+#   role: planner(문서만) | implementer | tester(읽기 전용) | debugger | reviewer
+#   verdict: 결과 문서의 "판정: 통과/실패"를 하네스가 읽고, 실패면 fix_stage로 고친 뒤 다시 검증(max_retries번)
+#   action: git-commit 은 하네스가 직접 커밋한다(when: commit_enabled 면 /commit on 일 때만). push는 하지 않는다.
+#   새 단계 id에는 prompt(할 일)를 쓴다. {output}은 그 단계의 결과 문서 경로로 바뀐다.
 name: default
+description: 요구사항 → 설계 → 명세 → 구현 → 검증 → 커밋
 stages:
   - { id: requirements, output: docs/requirements.md }
   - { id: design, input: [docs/requirements.md], output: docs/design.md }
@@ -9,5 +15,5 @@ stages:
     model: claude-sonnet-5-5
     input: [docs/spec.md, docs/implementation.md]
     output: docs/verification.md
-    verdict: { pattern: '^판정:\s*(통과|실패)', fix_stage: implement, max_retries: 2 }
-  - { id: commit, when: commit_enabled, action: git-commit }
+    verdict: { fix_stage: implement, max_retries: 2 }
+  - { id: commit, action: git-commit, when: commit_enabled }

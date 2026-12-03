@@ -81,11 +81,22 @@ export function sensitiveReasons(files: string[], diff: string): string[] {
   return [...reasons];
 }
 
-/** 보고에서 "보류 항목" 부분을 뽑는다. */
+/** 보고에서 "보류 항목" 부분을 뽑는다. 줄 머리에 있는 제목·굵은 글씨·"보류 항목:" 형태만 본다(본문 속 언급은 무시). */
 export function extractPending(text: string): string | null {
-  const m = /보류\s*항목[^\n]*\n?([\s\S]*?)(\n\s*\n#|\n#{1,6}\s|$)/.exec(text);
-  if (!m) return null;
-  const body = (m[1] || '').trim() || (/보류\s*항목\s*[:：]\s*(.+)/.exec(text)?.[1] ?? '').trim();
-  if (!body || /^([-*]\s*)?(없음|없습니다|none)(?=$|[\s.,:;)])/i.test(body)) return null;
-  return body.slice(0, 1000);
+  const lines = text.split(/\r?\n/);
+  const head = /^\s*(?:#{1,6}\s*)?(?:\*\*)?\s*보류\s*(?:항목|사항)\s*(?:\*\*)?\s*[:：]?\s*(?:\*\*)?\s*(.*)$/;
+  const isHeading = (l: string) => /^\s*#{1,6}\s/.test(l) || /^\s*\*\*[^*]+\*\*\s*[:：]?\s*$/.test(l);
+  const idx = lines.findIndex((l) => head.test(l));
+  if (idx < 0) return null;
+  const inline = head.exec(lines[idx])![1].trim();
+  const body: string[] = inline ? [inline] : [];
+  for (let j = idx + 1; j < lines.length; j++) {
+    const l = lines[j];
+    if (isHeading(l)) break;
+    if (!l.trim()) { if (body.length) break; continue; }
+    body.push(l.trim());
+  }
+  const text2 = body.join('\n').trim();
+  if (!text2 || /^([-*]\s*)?(없음|없습니다|none)(?=$|[\s.,:;)])/i.test(text2)) return null;
+  return text2.slice(0, 1000);
 }

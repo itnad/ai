@@ -101,7 +101,7 @@ web:
 auto_select_exclude: [push, deploy, publish, release, "배포", "푸시", "공개"]   # 선택지 문구에 있으면 자동 선택 제외
 ```
 
-### 3.3 `pipelines/default.yaml`
+### 3.3 `pipelines/default.yaml` (원본은 `templates/pipelines/`)
 ```yaml
 name: default
 stages:
@@ -113,7 +113,10 @@ stages:
       verdict: { pattern: '^판정:\s*(통과|실패)', fix_stage: implement, max_retries: 2 } }
   - { id: commit,       when: commit_enabled, action: git-commit }
 ```
-단계 추가·삭제는 이 목록을 고치면 된다. `model`이 없으면 `runner.model`.
+단계 항목: `id`(영어 소문자), `title`, `role`(planner·implementer·tester·debugger·reviewer), `model`, `input`(먼저 읽을 문서), `output`(이 단계가 쓸 문서, 필수), `prompt`(기본 지시문이 없는 새 단계는 필수, `{output}`은 결과 문서 경로로 바뀜), `verdict: {fix_stage, max_retries}`, `action: git-commit`, `when: always|commit_enabled`.
+기본 지시문이 있는 id: requirements, design, spec, implement, verify. 판정 형식은 "기준: / 판정: 통과|실패 / 근거:"와 "종합 판정:"으로 고정이다.
+검사: id 중복, 기본 지시문 없는 단계의 prompt, output 필수, 상대 경로(.. 와 절대 경로 금지), fix_stage는 앞 단계이고 하네스 동작 단계가 아님. 문제는 `harness pipeline check`가 한국어로 알려 준다.
+`model`이 없으면 역할의 모델, 그것도 없으면 `runner.model`. 예시 `templates/pipelines/quick.yaml`(명세 → 구현 → 검증).
 
 ### 3.3-1 `roles.yaml`
 ```yaml
@@ -295,7 +298,9 @@ AskUserQuestion의 여러 질문은 질문마다 카드를 하나씩 만든다. 
 | start / stop / status / doctor | 백그라운드 시작 / 중지 / 상태(코드 버전 경고 포함) / 환경 점검 | |
 | open [--print] | 대시보드를 브라우저로 열기(토큰 주소) | |
 | init | 데이터 폴더와 기본 설정 만들기(있는 파일은 그대로) | |
-| run "요청" [--project 이름 / --workdir 폴더] [--model 모델] | 요청 하나를 이 창에서 끝까지 실행(서버 없이). 결정 카드는 대기 시간 후 자동 선택. `--model`은 모든 역할을 그 모델로(설정 파일은 그대로) | 0 완료, 1 그 외 |
+| pipeline list / check [이름] | 파이프라인 목록, 파일 검사와 단계 요약 | 1 검사 실패 |
+| clean [--days 일] [--dry-run] [--yes] | 끝난 지 N일(기본 7) 넘은 작업의 worktree(브랜치는 남김)·확인용 임시 폴더·스크린샷 목록 → 확인 후 삭제. 데이터 폴더 밖은 지우지 않음 | |
+| run "요청" [--project 이름 / --workdir 폴더] [--model 모델] [--pipeline] | 요청 하나를 이 창에서 끝까지 실행(서버 없이). 결정 카드는 대기 시간 후 자동 선택. `--model`은 모든 역할을 그 모델로(설정 파일은 그대로) | 0 완료, 1 그 외 |
 | config get/set <키> [값] | 설정 조회·변경(검증 후 저장, 주석 유지) | 1 검증 실패 |
 | check-web URL [옵션] | 7.3 | 0 통과, 2 사용 오류, 3 기대 실패, 4 접속 실패 |
 | keytest | 누른 키의 바이트(16진수)와 해석 결과 표시, q로 끝 | |
@@ -345,6 +350,8 @@ harness check-web http://127.0.0.1:5173 \
 | 실제 E2E(③) | `npm run e2e:runner`: 첫 구현 세션을 10초 뒤 일부러 끊음 | 실제 Claude | 네트워크 중단 기록, 같은 세션으로 이어감, 독립 테스트 통과 |
 | 터미널(⑤) | `npm run e2e:tui`: 실제 `newai`를 가짜 TTY로. 요청, 예약, 화살표(CSI·옛 Windows 표기)·대체 키, 직접 입력, 명령 13종, 닫고 다시 열기, 앞 세션 이어 쓰기, 지우기 시퀀스 없음 | node-pty | 21개 확인 통과 |
 | 웹 대화(⑤) | `npm run e2e:webchat`: 요청·카드 키보드·예약·명령·새로 고침 후 기록 | check-web | 5개 확인 통과 |
+| 파이프라인(⑥) | 단위: 파일 검사, 단계별 새 대화·모델, 기획 역할 쓰기 제한, 문서 확인, 검증 실패 수정, 최대 횟수, 커밋·worktree, 사용자 정의, 재시작, clean | 가짜 러너 | 10개 통과 |
+| 파이프라인 실제(⑥) | `npm run e2e:pipeline`: 커밋 있는 저장소 + 커밋 허용 | 실제 Claude(Haiku) | 6단계 완료, 문서 5개, 검증 통과, 작업 브랜치에 하네스 커밋, 원래 브랜치 그대로, 프로그램 동작 |
 | 완료 기준 1(⑤) | `npm run e2e:first`: `newai`에 요청 하나만 넣고 손대지 않음 | 실제 Claude(Haiku) | 웹 화면 자동 선택, HTML 생성, 브라우저 확인, 독립 테스트 통과, 한국어 보고, 사람 답 0번, 커밋 없음 |
 | 역할 비교 | 같은 요청을 `single`과 `auto`로 실행 | 장시간 시나리오 안 | 비용·시간·검증 통과율 표 |
 | 장시간 | 1~2시간 무인: 파이프라인 + 후속 요청 + 일부러 낸 중단(서버 강제 종료, 네트워크 차단, 비용 한도, 가짜 사용량 한도) | 스크립트 | 모두 이어 감, 보고서에 "사람이 확인할 항목" |

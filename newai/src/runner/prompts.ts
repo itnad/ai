@@ -35,6 +35,9 @@ export function systemAppend(role: RoleName, c: PromptContext): string {
       '- 조사가 많이 필요하면 researcher 하위 에이전트에게 맡겨 요약만 받습니다.',
     );
   }
+  if (role === 'planner') {
+    lines.push('- 당신은 기획 담당입니다. 문서(docs/ 폴더)만 쓰고 코드는 만들지 않습니다.');
+  }
   if (role === 'tester' || role === 'reviewer' || role === 'releaser') {
     lines.push('- 당신은 읽기 전용 역할입니다. 파일을 고치거나 커밋하지 않습니다. 확인을 위한 실행(테스트, 빌드 확인, 서버 실행, 읽기 명령)만 합니다.');
   }

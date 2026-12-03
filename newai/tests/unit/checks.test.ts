@@ -9,6 +9,9 @@ test('보류 항목: "없음"으로 시작하면 보류 없음', () => {
   assert.equal(extractPending('보류 항목: 없음'), null);
   assert.equal(extractPending('## 보류 항목\n- 없습니다\n'), null);
   assert.match(extractPending('## 보류 항목\n- 모바일 화면 확인 못 함\n')!, /모바일/);
+  assert.equal(extractPending('- docs: 한 일, 실행 방법, 보류 항목을 담았습니다.\n\n**실행 방법**\nnode a.js\n\n**보류 항목**: 없음.'), null, '본문 속 언급은 무시');
+  assert.equal(extractPending('**보류 항목**\n- 다크 모드 못 넣음\n\n**다음**'), '- 다크 모드 못 넣음');
+  assert.equal(extractPending('보류 항목 없음.'), null);
 });
 
 test('완료 검사 항목', () => {
