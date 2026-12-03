@@ -22,7 +22,8 @@
     "e2e:first": "node tests/e2e/first-request.e2e.ts claude-haiku-5-5",
     "e2e:pipeline": "node tests/e2e/pipeline.e2e.ts claude-haiku-5-5",
     "e2e:release": "node tests/e2e/release.e2e.ts",
-    "e2e:release-real": "node tests/e2e/release-real.e2e.ts claude-haiku-5-5"
+    "e2e:release-real": "node tests/e2e/release-real.e2e.ts claude-haiku-5-5",
+    "e2e:bridge": "node tests/e2e/bridge.e2e.ts claude-haiku-5-5 && node tests/e2e/bridge-interactive.e2e.ts claude-haiku-5-5"
   },
   "dependencies": {
     "@anthropic-ai/claude-agent-sdk": "^0.3.332",

@@ -3,7 +3,7 @@
 Claude Code를 감싸는 개발 자동화 하네스. 사람이 없어도 멈추지 않고, 합리적으로 판단해서 계속 진행한다.
 push·배포 같은 되돌리기 어려운 일은 사람이 한다.
 
-**현재 상태: 구현 ⑦ 릴리스·서버 검토 완료.** 완료 기준 1(첫 요청 하나로 웹 화면·브라우저 확인·한국어 보고)을 실제 Claude로 확인했다. 동작하는 명령: `harness doctor`, `harness init`, `harness policy check`, `harness config get/set`.
+**현재 상태: 구현 ⑧ 알림·브리지·원격 응답·자동 실행 완료.** 남은 것은 1~2시간 무인 시나리오. 완료 기준 1(첫 요청 하나로 웹 화면·브라우저 확인·한국어 보고)을 실제 Claude로 확인했다. 동작하는 명령: `harness doctor`, `harness init`, `harness policy check`, `harness config get/set`.
 
 ```bash
 npm install
@@ -20,6 +20,7 @@ npm run e2e:first      # 완료 기준 1, 실제 Claude(Haiku)
 npm run e2e:pipeline   # 파이프라인 6단계, 실제 Claude(Haiku)
 npm run e2e:release    # 릴리스·서버 화면 실제 클릭(Claude 호출 없음)
 npm run e2e:release-real  # 릴리스 리뷰·정리와 서버 원인 정리, 실제 Claude(Haiku)
+npm run e2e:bridge     # 브리지 훅, 실제 Claude Code(임시 설정만 사용)
 ```
 
 | 문서 | 내용 |

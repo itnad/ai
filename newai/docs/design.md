@@ -268,21 +268,33 @@ SDK의 `env` 옵션은 기존 환경과 합쳐지지 않고 통째로 바뀐다.
 - `#/chat` 대화 화면(기본): 터미널과 같은 대화·명령. 하단 결정 카드는 ↑↓/1~3/Enter/Space(멈춤)/p(골라 두기)/i(직접 입력)로 조작. 새 카드가 뜨고 입력 칸이 비어 있으면 입력 칸 초점을 빼서 카드 키가 바로 먹게 한다.
 - `/dashboard`: 작업 목록·상세, 결정 기록, 규칙, 일정, 서버 검토, 릴리스, 설정(대기 시간).
 
-## 16. 알림과 원격 응답
-- 데스크톱: 결정 필요, 작업 종료, 서버 검토 이상.
-- Telegram: 봇 토큰과 허용 chat ID를 `secrets.yaml`에. long polling(`getUpdates`)이라 들어오는 포트가 필요 없다. 카드마다 인라인 버튼 3개 + 멈춤. `callback_data`에는 카드 ID와 1회용 짧은 서명.
-- Slack: Socket Mode(앱 토큰)로 같은 기능. 둘 중 설정된 것만 켠다.
+## 16. 알림과 원격 응답 (구현 ⑧)
+- `NotifyHub`(`src/notify/hub.ts`)가 켜진 채널에 같은 사건을 보낸다. 서버(`daemon.ts`)가 연결하는 사건:
+  - 결정 카드 생성: 사람 승인 카드이거나, 질문·계획·끝 질문·브리지처럼 권한 확인이 아닌 카드. 정책으로 바로 풀리는 권한 대기 카드는 알리지 않는다(알림 홍수 방지).
+  - 카드 결정·취소: 원격 메시지를 "→ 결정: … (사람/자동)"으로 고친다.
+  - 사람 승인 카드가 풀리지 않으면 30분마다 다시 알린다(`NEWAI_REMIND_MS`로 간격 조정 가능, 시험용).
+  - 작업 끝: 상태와 "사람이 확인할 항목".
+- 데스크톱(`desktop.ts`): Windows는 PowerShell 토스트(UTF-16 인코딩 명령이라 따옴표·한글 문제가 없다), macOS는 `osascript`, Linux는 `notify-send`. 같은 카드·작업은 한 번만. 실패해도 무시.
+- Telegram(`telegram.ts`): 봇 토큰과 허용 chat ID는 `secrets.yaml`. long polling(`getUpdates`)이라 들어오는 포트가 필요 없다. 카드마다 선택지 버튼 + "타이머 멈춤". 메시지에 답장하면 직접 입력 답이 된다.
+- Slack(`slack.ts`): Socket Mode(앱 토큰 `xapp-`)로 WebSocket을 열어 같은 기능. 버튼은 Block Kit, 직접 입력은 스레드 답장. `allowed_users`가 있으면 그 사용자만.
+- 버튼 값(`remote.ts`): `a:<카드ID>:<번호>:<서명>` / `p:<카드ID>:<서명>`. 서명은 서버 토큰으로 만든 HMAC-SHA256 앞 10자리. 카드는 한 번만 풀리므로 같은 버튼을 다시 눌러도 "이미 결정됨"만 돌려준다.
+- 원격으로는 결정 카드 답·멈춤만 한다. push·PR·설정 변경 버튼은 없다.
 
-## 17. 브리지 (F9.5)
-- `harness bridge install`: 사용자 전역 Claude Code 설정(`~/.claude/settings.json`)에 넣을 내용을 diff로 보여 주고 **확인을 받은 뒤에만** 백업을 만들고 추가한다. 넣는 항목:
-  - PreToolUse(matcher `AskUserQuestion|ExitPlanMode`) → `harness hook`, `timeout: 1800`.
-  - PermissionRequest → `harness hook`.
-- `harness hook`은 표준 입력 JSON을 서버로 보내고 카드가 풀릴 때까지 기다린 뒤 결과 JSON을 출력한다. 서버가 없거나 응답이 없으면 아무것도 출력하지 않고 0으로 끝나 원래 Claude Code 동작으로 돌아간다.
-- `harness bridge uninstall`: 표식이 있는 항목만 지운다(확인 후).
+## 17. 브리지 (F9.5, 구현 ⑧)
+- `harness bridge install [--settings 파일]`: 사용자 전역 Claude Code 설정(기본 `~/.claude/settings.json`, `CLAUDE_CONFIG_DIR`가 있으면 그 안)에 넣을 내용을 줄 단위 diff로 보여 주고 **`y`를 입력해야만** 백업(`settings.json.newai-backup-<시각>`)을 만들고 추가한다. 터미널이 아니면(파이프 등) `--yes` 없이는 바꾸지 않는다. 넣는 항목(모두 명령 끝에 표식 `--newai-bridge`):
+  - PreToolUse(matcher `AskUserQuestion|ExitPlanMode`) → `harness hook --home <데이터 폴더> --newai-bridge`, `timeout: 1800`.
+  - PermissionRequest(matcher `*`) → 같은 명령, `timeout: 1800`.
+  - 이미 있는 다른 훅은 그대로 두고, 다시 설치해도 하나만 남는다.
+- `harness hook`은 표준 입력 JSON을 서버 `/api/hook`으로 보내고 카드가 풀릴 때까지 기다린 뒤 결과 JSON을 출력한다. 서버가 없거나, 오류가 나거나, 30분 가까이 응답이 없으면 아무것도 출력하지 않고 0으로 끝나 원래 Claude Code 동작(사람에게 직접 묻기)으로 돌아간다.
+- 서버 쪽은 하네스 작업과 같은 `canUseTool` 판단을 쓴다(카드 출처 `bridge`). 정책상 즉시 허용은 바로 허용, 금지는 이유와 함께 거부, 그 밖은 카드. 훅 프로세스가 끊기면(사용자가 Claude Code에서 직접 답함 등) 그 카드를 취소한다.
+- `harness bridge uninstall`: 표식이 있는 항목만 지운다(diff·확인·백업 동일). `bridge status`는 설치 여부만 본다.
 
-## 18. 자동 실행 (F9.8)
-- Windows: `schtasks /Create /TN newai /SC ONLOGON /RL LIMITED /TR "<node> <INSTALL_DIR>\dist\cli.js serve"`. 해제는 `/Delete`. 등록 전 확인.
-- Linux: systemd 사용자 서비스, macOS: launchd. (선택)
+## 18. 자동 실행 (F9.8, 구현 ⑧)
+- `harness autostart install|uninstall|status [--yes] [--dry-run]`. 등록·해제 전에 만들 파일과 실행할 명령을 모두 보여 주고 확인을 받는다.
+- Windows: `schtasks /Create /TN newai /SC ONLOGON /RL LIMITED /F /TR "\"<node>\" \"<INSTALL_DIR>\bin\harness.js\" start --home \"<데이터 폴더>\""`. 관리자 권한이 필요 없다. 해제는 `/Delete`.
+- Linux: systemd 사용자 서비스(`~/.config/systemd/user/newai.service`, `Restart=always`) + `systemctl --user enable --now`.
+- macOS: launchd 사용자 에이전트(`~/Library/LaunchAgents/com.newai.harness.plist`, `KeepAlive`).
+- systemd·launchd가 돌볼 때는 `NEWAI_SUPERVISED=1`을 넣는다. 코드가 바뀌어 재시작할 때 서버가 스스로 새 프로세스를 띄우지 않고 종료 코드 75로 끝나 관리자가 다시 켠다(두 개가 뜨는 문제 방지).
 
 ## 19. 보고서
 - 작업 보고서: 요청, 결과, 실행 방법, 실제 확인한 것, 결정 기록(자동/사람), 중단과 이어가기, 비용, 보류 항목, **사람이 확인할 항목**.

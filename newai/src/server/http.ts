@@ -22,6 +22,10 @@ import { allFlags, setFlag, type FlagName } from '../core/flags.ts';
 import { dailyReport } from './daily.ts';
 import { ConfirmTokens, createPullRequest, pushBranch, readRelease, releaseInfo, releaseTarget, writeRelease } from '../release/release.ts';
 import { loadServers } from '../servers/servers.ts';
+import { makeCanUseTool } from '../decision/adapters.ts';
+import { hookOutput } from '../bridge/bridge.ts';
+import { QUESTION_TOOLS } from '../safety/tool-classify.ts';
+import type { NotifyHub } from '../notify/hub.ts';
 
 const WEB_DIR = fileURLToPath(new URL('../web/', import.meta.url));
 const MIME: Record<string, string> = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.svg': 'image/svg+xml' };
@@ -38,6 +42,7 @@ export interface ServerDeps {
   messages?: () => MessageLog | null;
   /** servers.yaml의 일정을 다시 읽는다 */
   reloadServers?: () => void;
+  notify?: NotifyHub;
 }
 
 export interface NewaiServer {
@@ -143,6 +148,32 @@ export function startServer(d: ServerDeps, o: { port: number; host?: string }): 
       broadcast('job.updated', job);
       queue.tick();
       return { conversation: getConversation(db, conv.id), job, reserved: !!active };
+    }
+    if (a === 'hook' && m === 'POST') {
+      // 브리지: 평소 Claude Code 훅 입력 → 결정 엔진 → 훅 출력. 연결이 끊기면(터미널에서 직접 답함 등) 카드를 취소한다.
+      const b = await readJson(req);
+      const input = (b.input ?? {}) as { hook_event_name?: string; tool_name?: string; tool_input?: Record<string, unknown>; cwd?: string };
+      const ev = input.hook_event_name ?? '';
+      const tool = input.tool_name ?? '';
+      if (!(ev === 'PermissionRequest' || (ev === 'PreToolUse' && QUESTION_TOOLS.has(tool)))) return { output: null };
+      const cards: string[] = [];
+      let answered = false;
+      req.socket.once('close', () => { if (!answered) for (const cid of cards) engine.cancel(cid); });
+      const canUse = makeCanUseTool({
+        engine, policy: rt.policy, workdir: input.cwd || rt.paths.home, jobId: null, deliver: 'hold', source: 'bridge',
+        onCard: (c) => cards.push(c.id),
+        context: () => ({ request: `평소 Claude Code 세션(${input.cwd ?? ''})의 ${tool}`, language: rt.config.language }),
+      });
+      try {
+        const r = await canUse(tool, input.tool_input ?? {}, { signal: new AbortController().signal } as never);
+        answered = true;
+        return { output: hookOutput(ev, r.behavior === 'allow' ? { behavior: 'allow', updatedInput: r.updatedInput } : { behavior: 'deny', message: r.message }) };
+      } catch { answered = true; return { output: null }; }
+    }
+    if (a === 'notify' && id === 'test' && m === 'POST') {
+      if (!d.notify || !d.notify.channels.length) throw new HttpError(409, '켜진 알림 채널이 없습니다(config.yaml의 notify, secrets.yaml).');
+      d.notify.jobFinished({ jobId: 'test', request: 'newai 알림 시험입니다', status: 'done', humanItems: [], costUsd: 0, kind: 'chat' });
+      return { channels: d.notify.channels.map((c) => c.name) };
     }
     if (a === 'flags') {
       if (m === 'GET') return allFlags(db);

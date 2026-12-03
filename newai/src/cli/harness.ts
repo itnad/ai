@@ -43,6 +43,12 @@ const HELP = `사용법: harness <명령> [옵션]
   pipeline list | check [이름]   파이프라인 목록, 파일 검사
   servers list | check [이름]    등록한 서버 목록, 지금 점검(--analyze: 문제 원인을 판단 모델로 정리)
   clean [--days <일>] [--yes]    끝난 작업의 worktree·임시 파일·오래된 스크린샷 정리(목록 확인 후 삭제)
+  bridge install | uninstall | status [--settings <파일>] [--yes]
+                                 평소 Claude Code의 질문·권한 확인을 newai로 보내는 훅(전역 설정 변경 전 확인)
+  hook                           (브리지 훅이 부르는 명령) 표준 입력의 훅 JSON을 서버에 보내고 결과를 출력
+  autostart install | uninstall | status [--yes] [--dry-run]
+                                 PC 로그인 시 newai 서버 자동 실행 등록·해제(바꾸기 전 확인)
+  notify test                    켜진 알림 채널(데스크톱·Telegram·Slack)로 시험 알림 보내기
   help                           이 도움말
 
 공통 옵션
@@ -339,6 +345,62 @@ export async function main(argv: string[]): Promise<number> {
           return bad.length ? 1 : 0;
         }
         break;
+      }
+      case 'bridge': {
+        const p = paths(a);
+        const { bridgeCommand, defaultSettingsFile, planBridge, applyBridge, isInstalled, readSettings } = await import('../bridge/bridge.ts');
+        const { confirm } = await import('./clean.ts');
+        const file = typeof a.opts.settings === 'string' ? path.resolve(a.opts.settings) : defaultSettingsFile();
+        if (sub === 'status' || !sub) { out(`${file}: ${isInstalled(readSettings(file)) ? '브리지 설치됨' : '브리지 없음'}`); return 0; }
+        if (sub !== 'install' && sub !== 'uninstall') break;
+        const homeArg = typeof a.opts.home === 'string' ? p.home : undefined;
+        const change = planBridge(file, sub, bridgeCommand(p.installDir, homeArg));
+        if (!change.changed) { out(sub === 'install' ? '이미 설치되어 있습니다.' : '설치된 브리지가 없습니다.'); return 0; }
+        out(`${sub === 'install' ? '브리지를 설치하면' : '브리지를 제거하면'} 다음 파일이 바뀝니다: ${file}`);
+        out('(이 파일은 이 PC의 모든 Claude Code 세션에 적용되는 전역 설정입니다)');
+        out(change.diff.split('\n').filter((l) => !l.startsWith('  ') || l.includes('hook')).join('\n'));
+        if (!a.opts.yes && !(await confirm('이대로 바꿀까요?'))) { out('바꾸지 않았습니다.'); return 0; }
+        const backup = await applyBridge(change);
+        out(`바꿨습니다.${backup ? ` 백업: ${backup}` : ''}`);
+        if (sub === 'install') out('newai 서버가 켜져 있을 때만 결정 엔진으로 갑니다. 꺼져 있으면 평소처럼 Claude Code가 직접 묻습니다.');
+        return 0;
+      }
+      case 'hook': {
+        // 브리지 훅: 어떤 문제가 있어도 출력 없이 0으로 끝나 평소 Claude Code 동작으로 돌아간다.
+        try {
+          const chunks: Buffer[] = [];
+          for await (const c of process.stdin) chunks.push(c as Buffer);
+          const input = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
+          const c = await locateServer(paths(a));
+          if (!c || !(await ping(c))) return 0;
+          const r = await call<{ output: unknown }>(c, 'POST', '/api/hook', { input }, 1_790_000);
+          if (r.status === 200 && r.body?.output) process.stdout.write(JSON.stringify(r.body.output));
+        } catch { /* 평소 동작으로 */ }
+        return 0;
+      }
+      case 'autostart': {
+        const p = paths(a);
+        ensureHome(p);
+        const { autostartPlan, describePlan, applyPlan, runCmd } = await import('./autostart.ts');
+        const { confirm } = await import('./clean.ts');
+        const plan = autostartPlan(process.platform, { node: process.execPath, harness: path.join(p.installDir, 'bin', 'harness.js'), home: p.home, unitDir: typeof a.opts['unit-dir'] === 'string' ? a.opts['unit-dir'] : undefined });
+        if (sub === 'status' || !sub) { const r = runCmd(plan.status); out(r.ok ? `등록됨: ${r.output.split('\n')[0] ?? ''}` : '등록되지 않음'); return 0; }
+        if (sub !== 'install' && sub !== 'uninstall') break;
+        out(describePlan(plan, sub));
+        if (a.opts['dry-run']) return 0;
+        if (!a.opts.yes && !(await confirm(sub === 'install' ? '이대로 등록할까요?' : '이대로 해제할까요?'))) { out('바꾸지 않았습니다.'); return 0; }
+        const r = applyPlan(plan, sub);
+        for (const l of r.log) out(l);
+        return r.ok ? 0 : 1;
+      }
+      case 'notify': {
+        if (sub !== 'test') break;
+        const c = await connected(a);
+        if (!c) return 1;
+        const r = await call<{ channels?: string[]; error?: string }>(c, 'POST', '/api/notify/test');
+        if (r.status !== 200) { err(r.body.error ?? `실패(${r.status})`); return 1; }
+        out(`시험 알림을 보냈습니다: ${r.body.channels?.join(', ')}`);
+        return 0;
       }
       case 'clean': {
         const p = paths(a);

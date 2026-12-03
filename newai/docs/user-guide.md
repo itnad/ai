@@ -1,6 +1,6 @@
 # newai 사용 설명서 (초안)
 
-> **상태: 구현 중.** 지금 동작하는 것은 `newai` 대화 화면(터미널·웹), 파이프라인(`/p`), 릴리스(push·PR 버튼), 서버 검토, `harness doctor/init/policy check/config/run/start/stop/status/open/check-web/keytest/pipeline/clean/servers`다. 알림·브리지·원격 응답·자동 실행은 ⑧ 단계에서 추가된다. 나머지는 각 구현 단계가 끝날 때 실제 동작에 맞춰 고친다.
+> **상태: 구현 중.** 지금 동작하는 것은 `newai` 대화 화면(터미널·웹), 파이프라인(`/p`), 릴리스(push·PR 버튼), 서버 검토, `harness doctor/init/policy check/config/run/start/stop/status/open/check-web/keytest/pipeline/clean/servers`다. 알림·브리지·원격 응답(Telegram·Slack)·자동 실행(⑧)도 동작한다. Windows·macOS 전용 동작은 사용자 PC에서 확인이 남아 있다.
 
 ## 1. 설치
 
@@ -116,12 +116,56 @@ servers:
 
 ## 6. 선택 기능
 
+### 6-A. 알림
+결정 카드가 뜨거나 작업이 끝나면 데스크톱 알림이 온다(`config.yaml`의 `notify.desktop`, 기본 켜짐). 사람 승인 카드는 풀릴 때까지 30분마다 다시 알린다. 서버가 켜진 상태에서 시험:
+
 ```bash
-harness bridge install      # 평소 Claude Code 질문도 결정 카드로(전역 설정 변경 전 확인)
-harness autostart install   # Windows 로그인 시 자동 실행(등록 전 확인)
+harness notify test
 ```
 
-Telegram 원격 답변은 `secrets.yaml`에 봇 토큰과 chat ID를 넣고 `config.yaml`의 `notify.telegram: true`로 켠다.
+### 6-B. Telegram으로 답하기
+1. Telegram에서 BotFather로 봇을 만들고 토큰을 받는다.
+2. 그 봇에게 아무 말이나 보낸 뒤, 자기 chat ID를 확인한다(예: `https://api.telegram.org/bot<토큰>/getUpdates`의 `chat.id`).
+3. 데이터 폴더의 `secrets.yaml`(권한 600)에 적는다:
+   ```yaml
+   telegram:
+     bot_token: "123456:ABC..."
+     chat_ids: [123456789]
+   ```
+4. `harness config set notify.telegram true` 후 서버 재시작(`harness stop` → `harness start`).
+
+카드가 오면 버튼으로 고르거나, 메시지에 답장해 직접 입력한다. "타이머 멈춤" 버튼은 자동 선택을 멈춘다. 등록한 chat ID가 아닌 곳의 버튼은 무시된다.
+
+### 6-C. Slack으로 답하기
+Slack 앱을 만들고 Socket Mode를 켠 뒤 앱 토큰(`xapp-`, `connections:write`)과 봇 토큰(`xoxb-`, `chat:write`)을 받는다. 스레드 답장을 받으려면 이벤트 구독에 `message.channels`를 추가하고, 봇을 채널에 초대한다.
+
+```yaml
+slack:
+  app_token: "xapp-..."
+  bot_token: "xoxb-..."
+  channel: "C0123456"
+  allowed_users: ["U0123456"]   # 비우면 채널의 누구나
+```
+
+`harness config set notify.slack true` 후 서버 재시작.
+
+### 6-D. 평소 Claude Code의 질문도 카드로(브리지)
+```bash
+harness bridge install
+```
+사용자 전역 Claude Code 설정(`~/.claude/settings.json`)에 넣을 내용을 먼저 보여 주고, `y`를 입력해야 바꾼다. 바꾸기 전 백업을 만든다. 설치 후에는 평소 `claude`에서 생기는 질문(AskUserQuestion)과 권한 확인이 newai 결정 카드로 와서 터미널·웹·휴대폰에서 답할 수 있다. 정책상 안전한 명령은 바로 허용되고 `git push` 같은 금지 명령은 거부된다. newai 서버가 꺼져 있으면 Claude Code가 원래대로 직접 묻는다.
+
+```bash
+harness bridge status
+harness bridge uninstall
+```
+
+### 6-E. PC 로그인 시 자동 실행
+```bash
+harness autostart install --dry-run   # 무엇을 바꾸는지만 보기
+harness autostart install
+```
+Windows는 작업 스케줄러(작업 이름 `newai`, 관리자 권한 불필요), Linux는 systemd 사용자 서비스, macOS는 launchd에 등록한다. 해제는 `harness autostart uninstall`.
 
 ## 6-0. 서버와 대시보드
 
@@ -192,3 +236,5 @@ harness config set decision.timeout 5m
 | 개선한 기능이 반영 안 됨 | `/status`의 서버 버전과 코드 버전 비교. 다르면 작업이 끝난 뒤 자동 재시작 |
 | 작업이 멈춘 것 같음 | `/status`에서 "이어가기 대기" 사유와 재개 시각 확인 |
 | 화살표 키 안 됨 | `harness keytest`, 대체 키 j/k·숫자 |
+| 알림이 안 옴 | `harness notify test`가 보여 주는 채널 목록, 서버 로그의 "알림(…) 실패", `secrets.yaml` 오류 메시지 |
+| 브리지 설치 후 Claude Code가 이상함 | `harness bridge uninstall` 또는 백업 파일(`settings.json.newai-backup-…`)로 되돌리기 |

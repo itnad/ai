@@ -36,7 +36,7 @@ export class DecisionEngine extends EventEmitter<EngineEvents> {
   private timeoutMs: number;
   private cards = new Map<string, Card>();
   private timers = new Map<string, unknown>();
-  private waiters = new Map<string, ((r: Resolution) => void)[]>();
+  private waiters = new Map<string, { resolve: (r: Resolution) => void; reject: (e: Error) => void }[]>();
 
   private readonly o: EngineOptions;
 
@@ -113,9 +113,10 @@ export class DecisionEngine extends EventEmitter<EngineEvents> {
     const c = this.cards.get(id);
     if (!c) return Promise.reject(new EngineError(`없는 카드입니다: ${id}`));
     if (c.status === 'resolved' && c.answer && c.resolvedBy) return Promise.resolve({ card: structuredClone(c), answer: c.answer, resolvedBy: c.resolvedBy });
-    return new Promise((resolve) => {
+    if (c.status === 'cancelled') return Promise.reject(new EngineError(`취소된 카드입니다: ${id}`));
+    return new Promise((resolve, reject) => {
       const list = this.waiters.get(id) ?? [];
-      list.push(resolve);
+      list.push({ resolve, reject });
       this.waiters.set(id, list);
     });
   }
@@ -166,7 +167,7 @@ export class DecisionEngine extends EventEmitter<EngineEvents> {
     c.resolvedAt = this.clock.now();
     this.o.store?.save(c);
     const res: Resolution = { card: structuredClone(c), answer, resolvedBy: by };
-    for (const w of this.waiters.get(c.id) ?? []) w(res);
+    for (const w of this.waiters.get(c.id) ?? []) w.resolve(res);
     this.waiters.delete(c.id);
     this.emit('resolved', res);
   }
@@ -236,6 +237,7 @@ export class DecisionEngine extends EventEmitter<EngineEvents> {
     c.status = 'cancelled';
     c.resolvedAt = this.clock.now();
     this.o.store?.save(c);
+    for (const w of this.waiters.get(id) ?? []) w.reject(new EngineError(`취소된 카드입니다: ${id}`));
     this.waiters.delete(id);
     this.emit('updated', structuredClone(c));
   }

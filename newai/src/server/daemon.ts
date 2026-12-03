@@ -6,6 +6,8 @@ import { JobQueue } from '../queue/queue.ts';
 import { Scheduler } from '../queue/scheduler.ts';
 import { createRuntime, type Runtime, type RuntimeOptions } from '../runtime.ts';
 import { MessageLog } from './messages.ts';
+import { buildNotifyHub } from '../notify/build.ts';
+import type { Channel, NotifyHub } from '../notify/hub.ts';
 import { Cron } from 'croner';
 import { createJob } from '../queue/jobs.ts';
 import { loadServers } from '../servers/servers.ts';
@@ -21,6 +23,8 @@ export interface DaemonOptions extends RuntimeOptions {
   queueIntervalMs?: number;
   /** 재시작 방법. 기본: 새 서버를 분리 실행하고 이 프로세스는 끝남. 시험에서는 바꿔 끼운다. */
   onRestart?: (d: Daemon) => void | Promise<void>;
+  /** 시험용: 알림 채널을 직접 넣는다 */
+  notifyChannels?: Channel[];
   log?: (msg: string) => void;
 }
 
@@ -33,6 +37,7 @@ export interface Daemon {
   token: string;
   restartPending: () => boolean;
   messages: MessageLog | null;
+  notify: NotifyHub;
   close: () => Promise<void>;
 }
 
@@ -64,7 +69,7 @@ export async function startDaemon(o: DaemonOptions = {}): Promise<Daemon> {
   };
 
   const daemon: Daemon = {
-    rt, queue, scheduler, watcher, token, server: undefined as unknown as NewaiServer, messages: null,
+    rt, queue, scheduler, watcher, token, server: undefined as unknown as NewaiServer, messages: null, notify: undefined as unknown as NotifyHub,
     restartPending: () => pending,
     close: async () => {
       if (closed) return;
@@ -72,6 +77,7 @@ export async function startDaemon(o: DaemonOptions = {}): Promise<Daemon> {
       watcher.stop();
       scheduler.stop();
       for (const c of serverCrons) c.stop();
+      await daemon.notify?.stop();
       queue.close();
       rt.engine.shutdown();
       await daemon.server.close();
@@ -85,6 +91,7 @@ export async function startDaemon(o: DaemonOptions = {}): Promise<Daemon> {
     status: () => ({ restartPending: pending }),
     messages: () => messages,
     reloadServers,
+    get notify() { return daemon.notify; },
     onStopRequest: () => { log('중지 요청을 받았습니다.'); void daemon.close().then(() => process.exit(0)); },
   }, { port: o.port ?? rt.config.server.port, host: rt.config.server.host });
 
@@ -93,6 +100,16 @@ export async function startDaemon(o: DaemonOptions = {}): Promise<Daemon> {
   rt.engine.on('created', (c) => messages?.cardCreated(c));
   rt.engine.on('resolved', (r) => messages?.cardResolved(r.card));
   queue.on('finished', (r) => messages?.finished(r));
+  // 알림: 결정이 필요할 때(사람이 볼 만한 카드), 작업이 끝날 때, 서버 문제
+  daemon.notify = buildNotifyHub({ rt, token, log, extra: o.notifyChannels });
+  rt.engine.on('created', (c) => { if (c.level === 'human' || c.source !== 'permission') daemon.notify.cardCreated(c); });
+  rt.engine.on('resolved', (r) => daemon.notify.cardResolved(r.card));
+  rt.engine.on('updated', (c) => { if (c.status === 'cancelled') daemon.notify.cardResolved(c); });
+  queue.on('finished', (r) => {
+    const j = rt.db.prepare('SELECT request, kind FROM jobs WHERE id = ?').get(r.jobId) as { request: string; kind: string } | undefined;
+    daemon.notify.jobFinished({ jobId: r.jobId, request: j?.request ?? '', kind: j?.kind ?? '', status: r.status, humanItems: r.humanItems, costUsd: r.costUsd });
+  });
+  await daemon.notify.start();
 
   await writePortFile(rt.L.portFile, { port: daemon.server.port, pid: process.pid, version: watcher.bootVersion, home: rt.paths.home, startedAt: new Date().toISOString() });
 
@@ -101,6 +118,8 @@ export async function startDaemon(o: DaemonOptions = {}): Promise<Daemon> {
     if (o.onRestart) return o.onRestart(daemon);
     const port = daemon.server.port;
     await daemon.close();
+    // systemd·launchd가 돌보는 경우: 새 프로세스를 띄우지 않고 끝나면 관리자가 다시 켠다.
+    if (process.env.NEWAI_SUPERVISED) process.exit(75);
     spawnDetachedServer({ installDir: rt.paths.installDir, home: rt.paths.home, port, logDir: rt.L.logs });
     process.exit(0);
   };

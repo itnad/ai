@@ -18,8 +18,8 @@ newai/
     release/   release.ts
     servers/   server-check.ts
     learn/     rules.ts history.ts
-    notify/    desktop.ts telegram.ts slack.ts
-    bridge/    install.ts hook.ts
+    notify/    hub.ts desktop.ts telegram.ts slack.ts remote.ts build.ts
+    bridge/    bridge.ts
     server/    http.ts api.ts ws.ts auth.ts lifecycle.ts
     tui/       app.ts render.ts keys.ts keytest.ts
     web/       (Preact) chat/ dashboard/
@@ -151,7 +151,19 @@ servers:
 ```
 
 ### 3.5 `secrets.yaml`
-`telegram: {bot_token, chat_ids: []}`, `slack: {app_token, bot_token, channel}`. 로그·보고서·에이전트 환경에 절대 넣지 않는다.
+```yaml
+telegram:
+  bot_token: "123456:ABC..."     # BotFather가 준 토큰
+  chat_ids: [123456789]          # 버튼·답장을 받아들일 대화(하나 이상)
+slack:
+  app_token: "xapp-..."          # Socket Mode 앱 토큰
+  bot_token: "xoxb-..."          # chat:write 권한 봇 토큰
+  channel: "C0123456"            # 카드를 올릴 채널
+  allowed_users: ["U0123456"]    # 비우면 채널의 누구나
+```
+- 모르는 키·형식 오류는 한국어로 거부한다. 다른 사용자가 읽을 수 있는 권한이면 경고한다(Windows 제외).
+- `config.yaml`의 `notify.telegram`/`notify.slack`이 `true`이고 이 파일에 해당 항목이 있을 때만 켠다.
+- 로그·보고서·에이전트 환경에 절대 넣지 않는다. 오류 글은 `maskSecrets`로 토큰 형식을 가린다.
 
 ## 4. 데이터베이스 (`newai.db`, WAL)
 
@@ -201,7 +213,8 @@ servers:
 | GET | /api/reports/:jobId · /api/reports/daily | 보고서 |
 | GET | /api/release/:jobId | diff, 결정, 판정 |
 | POST | /api/release/:jobId/push · /pr | 사람 버튼 전용(확인 토큰 필요) |
-| POST | /api/hook | 브리지 훅 요청(카드가 풀릴 때까지 대기) |
+| POST | /api/hook | 브리지 훅 요청(카드가 풀릴 때까지 대기). 응답 `{output}`(훅 출력 JSON, 관여하지 않으면 `null`). 연결이 끊기면 카드 취소 |
+| POST | /api/notify/test | 켜진 알림 채널로 시험 알림. 응답 `{channels}` |
 | GET·POST·DELETE | /api/schedules, /api/schedules/:id, POST /api/schedules/:id/run | 일정(cron) 목록·추가·삭제·지금 실행 |
 | POST | /api/server/stop | 서버 끝내기 |
 | GET | /api/release | 릴리스 대기 목록(앞선 커밋이 있는 끝난 작업) |
@@ -313,9 +326,10 @@ AskUserQuestion의 여러 질문은 질문마다 카드를 하나씩 만든다. 
 | check-web URL [옵션] | 7.3 | 0 통과, 2 사용 오류, 3 기대 실패, 4 접속 실패 |
 | keytest | 누른 키의 바이트(16진수)와 해석 결과 표시, q로 끝 | |
 | clean [--dry-run] | 정리 대상 목록 → 확인 후 삭제 | |
-| bridge install / uninstall | 확인 후 전역 Claude Code 설정 변경 | |
-| hook | 브리지 훅 실행(설정에서 호출) | |
-| autostart install / uninstall | 확인 후 작업 스케줄러 등록·해제 | |
+| bridge install / uninstall / status [--settings 파일] [--yes] | diff 표시 → 확인(`y`) → 백업 → 전역 Claude Code 설정 변경. 터미널이 아니면 `--yes` 없이는 바꾸지 않음 | 1 설정 파일 오류 |
+| hook | 브리지 훅 실행(설정에서 호출). 어떤 오류든 출력 없이 0 | 항상 0 |
+| autostart install / uninstall / status [--yes] [--dry-run] | 만들 파일·명령 표시 → 확인 → Windows 작업 스케줄러 / systemd 사용자 서비스 / launchd 등록·해제 | 1 명령 실패 |
+| notify test | 실행 중 서버에 시험 알림 요청, 켜진 채널 목록 출력 | 1 서버 없음 |
 | policy check "명령" / --write / --read / --url / --option | 정책 판정 결과 출력 | 0 즉시 허용, 10 대기 필수, 11 사람 승인, 12 거부 |
 | report [작업ID] | 보고서 출력 | |
 
@@ -336,7 +350,10 @@ harness check-web http://127.0.0.1:5173 \
 - 입력: Claude Code 훅 표준 입력 JSON(`hook_event_name`, `tool_name`, `tool_input`, `session_id`, `cwd`).
 - AskUserQuestion → 출력 `{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"allow","updatedInput":{...tool_input,"answers":{질문:답}}}}` (실측 통과 형식).
 - PermissionRequest → `{"hookSpecificOutput":{"hookEventName":"PermissionRequest","decision":{"behavior":"allow"|"deny", ...}}}`.
-- 서버 없음·시간 초과 → 출력 없이 종료 코드 0.
+- ExitPlanMode → 카드(계획 승인/수정 요청). 그 밖의 PreToolUse 도구 → 관여하지 않음(출력 없음).
+- PermissionRequest의 Bash·Write·Edit·WebFetch 등 → 하네스 정책 판정. 즉시 허용은 `allow`, 금지는 `deny`와 이유, 대기·사람 승인은 카드.
+- 서버 없음·오류·시간 초과(약 29분 50초) → 출력 없이 종료 코드 0.
+- 실측(⑧): 대화형 Claude Code에서 AskUserQuestion이 카드가 되고 API로 고른 답이 Claude에게 전달됨. 출력 모드(`-p`)에서는 AskUserQuestion이 쓰이지 않지만 PermissionRequest 훅은 동작함.
 
 ## 9. 시스템 프롬프트 추가 문구(요지)
 1. 보고·질문은 `{언어}`로 한다(사용자가 명시한 언어가 우선).
@@ -363,6 +380,8 @@ harness check-web http://127.0.0.1:5173 \
 | 릴리스·서버(⑦) | 단위: 토큰·GitHub 주소·PR 초안 읽기·servers.yaml·헬스 체크·로그 명령, API 전체 흐름(준비 전 push 거부, 보안 잠금, 확인, push, PR, 토큰 재사용 거부), 서버 검토 작업 | 가짜 러너·bare 원격·가짜 gh | 4개 통과 |
 | 릴리스 화면(⑦) | `npm run e2e:release`: 실제 클릭으로 준비 → 잠김 → 확인 → 확인 상자 취소 → push → PR, 서버 화면 점검 | check-web | 4개 통과 |
 | 릴리스·서버 실제(⑦) | `npm run e2e:release-real` | 실제 Claude(Haiku) | 리뷰어가 명령 주입 지적, 한국어 PR 초안, push 잠김 기록, 서버 원인 정리에 DB 연결 언급 |
+| 알림·브리지(⑧) | 단위: 데스크톱 명령(Windows 토스트 인코딩·이스케이프, macOS, Linux)과 중복 방지, 버튼 서명 변조 거부, secrets.yaml 검사·가리기, Telegram 가짜 API(버튼·허용 대화·서명·답장·메시지 고침), Slack 가짜 Socket Mode(확인 응답·허용 사용자·스레드 답장), 브리지 설정 편집(기존 훅 보존·중복 없음·제거·백업·깨진 JSON), 실제 `harness hook` 프로세스(질문 카드·정책 허용·push 거부·관여 안 함·연결 끊김 시 카드 취소·서버 없음), 자동 실행 계획 3종, 데몬 알림 연결, 사람 승인 다시 알림 | node:test, 가짜 HTTP·WebSocket 서버 | 10개 통과 |
+| 브리지 실제(⑧) | `npm run e2e:bridge`: 임시 settings 파일만 `--settings`로(전역 설정 그대로). 출력 모드로 권한 요청, 가짜 TTY 대화형으로 AskUserQuestion | 실제 Claude Code(Haiku) | 허용 명령 사람 없이 실행, push 거부, 질문이 카드가 되고 API 답이 전달됨 |
 | 완료 기준 1(⑤) | `npm run e2e:first`: `newai`에 요청 하나만 넣고 손대지 않음 | 실제 Claude(Haiku) | 웹 화면 자동 선택, HTML 생성, 브라우저 확인, 독립 테스트 통과, 한국어 보고, 사람 답 0번, 커밋 없음 |
 | 역할 비교 | 같은 요청을 `single`과 `auto`로 실행 | 장시간 시나리오 안 | 비용·시간·검증 통과율 표 |
 | 장시간 | 1~2시간 무인: 파이프라인 + 후속 요청 + 일부러 낸 중단(서버 강제 종료, 네트워크 차단, 비용 한도, 가짜 사용량 한도) | 스크립트 | 모두 이어 감, 보고서에 "사람이 확인할 항목" |
